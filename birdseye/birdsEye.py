@@ -451,3 +451,9 @@ class birdsEye():
 
         with open(os.path.join(self.img_dir, 'out_dict.pkl'), 'wb') as f:
             pickle.dump(out_dict, f)
+
+
+if __name__ == '__main__':
+    obj = birdsEye(img_dir=os.path.join(os.path.expanduser('~'), 'parsed_flight'), \
+                    db_name=os.path.join(os.path.expanduser('~'), 'parsed_flight', 'flight_data.db')
+    obj.parseFlightDatabase()
