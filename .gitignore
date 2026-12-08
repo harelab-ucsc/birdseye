@@ -6,3 +6,7 @@ __pycache__/
 **/clicks.png
 **/birdseye.egg-info/
 .venv/
+venv/
+models/*
+holding/*
+
