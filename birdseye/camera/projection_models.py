@@ -119,7 +119,7 @@ def draw_camera(
     )
 
     hit_result = proj.backend.raycast(origins, dirs)
-    t_hit = hit_result["t_hit"].numpy()
+    t_hit = hit_result["t_hit"]
     hit_points = np.where(
         np.isfinite(t_hit)[:, None], origins + t_hit[:, None] * dirs, np.nan
     )
@@ -211,8 +211,14 @@ class GeometryBackend(ABC):
         """
         Intersect rays with world geometry.
 
-        returns:
-            (N,3) world points or None for misses
+        Args:
+            origins: (N,3) world coordinates
+            directions: (N,3) world directions
+
+        Returns:
+            dict of numpy arrays. Every backend provides "t_hit": (N,) float64
+            ray parameter of the first hit (inf for a miss), so the hit point
+            is origins + t_hit * directions. Backends may add more keys.
         """
         pass
 
@@ -230,7 +236,7 @@ class ProjectionEngine:
 
         ans = self.backend.raycast(origins, directions)
 
-        t = ans["t_hit"].numpy()
+        t = ans["t_hit"]
         valid = np.isfinite(t)
 
         points = origins + directions * t[:, None]
@@ -243,8 +249,8 @@ class ProjectionEngine:
             valid=valid,
         )
 
-    def world_to_image(self, points, T_cam_world):
-        return self.camera.world_to_image(points, T_cam_world)
+    def world_to_image(self, points, T_world_cam):
+        return self.camera.world_to_image(points, T_world_cam)
 
     def camera_frustum(self, image_shape, T_cam_world, stride="corners"):
         # TODO: change so that we don't assume rectangular frame
@@ -277,7 +283,7 @@ class ProjectionEngine:
         target_dist = np.linalg.norm(vectors, axis=1)
         dirs = vectors / (target_dist[:, None] + 1e-12)
         hit_result = self.backend.raycast(origins, dirs)
-        t_hit = hit_result["t_hit"].numpy()
+        t_hit = hit_result["t_hit"]
 
         # visible if:
         #   first thing hit is the target itself
@@ -293,7 +299,9 @@ class ProjectionEngine:
         occlusion_check=True,
         epsilon=0.25,
     ):
-        pixels, in_front = self.world_to_image(world_points, T_cam_world)
+        pixels, in_front = self.world_to_image(
+            world_points, np.linalg.inv(T_cam_world)
+        )
         in_frame = self.pixels_in_view(pixels)
         candidate_mask = in_front & in_frame
         if not occlusion_check:
@@ -333,10 +341,13 @@ class ProjectionEngine:
             depth
         """
 
-        # Render mesh
+        # Render mesh. The scene is stored relative to backend.origin
+        # (float32 precision), so shift the camera pose into that frame.
+        T_cam_local = np.array(T_cam_world, dtype=np.float64)
+        T_cam_local[:3, 3] -= self.backend.origin
         rays = self.backend.scene.create_rays_pinhole(
             self.camera.K,
-            np.linalg.inv(T_cam_world),
+            np.linalg.inv(T_cam_local),
             self.camera.width,
             self.camera.height,
         )
@@ -431,16 +442,19 @@ class ProjectionEngine:
 
         return np.einsum("nij,njk->nik", J_pixel, J_xi)
 
-    def numerical_projection_jacobian(self, T, Pw, eps=1e-6):
-        J = np.zeros((2,6))
-        u0 = self.camera.project(T, Pw)
-
+    def numerical_projection_jacobian(self, T, Pw, eps=1e-4):
+        """Central-difference counterpart of analytic_projection_jacobian:
+        (N,2,6) derivative of pixels w.r.t. a left-sided se(3) update of the
+        world->camera transform T. eps=1e-4 keeps float64 rounding of
+        UTM-sized points well below the difference signal."""
+        Pw = np.atleast_2d(np.asarray(Pw, dtype=np.float64))
+        J = np.zeros((len(Pw), 2, 6))
         for i in range(6):
-            d = eps*np.ones(6)
-            T_pert = SE3.perturb(T, d)
-            u1 = self.camera.world_to_image(Pw, T_pert)
-            J[:,i] = (u1 - u0) / eps
-
+            d = np.zeros(6)
+            d[i] = eps
+            u_plus, _ = self.camera.world_to_image(Pw, SE3.apply_se3_update(T, d))
+            u_minus, _ = self.camera.world_to_image(Pw, SE3.apply_se3_update(T, -d))
+            J[:, :, i] = (u_plus - u_minus) / (2 * eps)
         return J
 
 
@@ -450,45 +464,79 @@ class FlatWorldBackend(GeometryBackend):
 
     # ray → plane intersection
     def raycast(self, origins, directions):
+        origins = np.asarray(origins, dtype=np.float64)
+        directions = np.asarray(directions, dtype=np.float64)
         denom = directions[:, 2]
-        valid = np.abs(denom) > 1e-8
-        t = np.full(len(origins), np.nan)
+        t = np.full(len(origins), np.inf)
+        valid = np.abs(denom) > 1e-12
         t[valid] = (self.ground_z - origins[valid, 2]) / denom[valid]
-        hits = np.full_like(origins, np.nan)
-        hits[valid] = origins[valid] + directions[valid] * t[valid, None]
-        return hits
+        t[t < 0] = np.inf  # plane is behind the ray origin
+        return {"t_hit": t}
 
 
 class MeshBackend(GeometryBackend):
-    def __init__(self, scene):
+    """
+    Open3D raycasting backend.
+
+    Open3D's RaycastingScene works in float32, which rounds UTM coordinates
+    (northing ~4e6 m) to 0.25 m. The scene therefore holds the mesh relative to
+    `origin` (float64, world coordinates); every query is shifted into that
+    local frame in float64 before the float32 cast, and results come back in
+    world coordinates. Build scenes from world-coordinate meshes with
+    `from_triangle_mesh`.
+    """
+
+    INVALID_ID = o3d.t.geometry.RaycastingScene.INVALID_ID
+
+    def __init__(self, scene, origin=None):
         self.scene = scene
+        self.origin = (
+            np.zeros(3) if origin is None else np.asarray(origin, dtype=np.float64)
+        )
+
+    @classmethod
+    def from_triangle_mesh(cls, mesh, fill_holes=False):
+        """Build a backend from a legacy Open3D mesh in world coordinates."""
+        origin = mesh.get_axis_aligned_bounding_box().get_center()
+        local = o3d.geometry.TriangleMesh(mesh)
+        local.translate(-origin)
+        tmesh = o3d.t.geometry.TriangleMesh.from_legacy(local)
+        if fill_holes:
+            tmesh = tmesh.fill_holes()
+        scene = o3d.t.geometry.RaycastingScene()
+        scene.add_triangles(tmesh)
+        return cls(scene, origin)
+
+    def _cast(self, origins, directions):
+        rel = np.asarray(origins, dtype=np.float64) - self.origin
+        rays = np.hstack((rel, np.asarray(directions, dtype=np.float64)))
+        return self.scene.cast_rays(
+            o3d.core.Tensor(rays.astype(np.float32), dtype=o3d.core.Dtype.Float32)
+        )
 
     def raycast(self, origins, directions):
         """
         Vectorized raycast interface.
 
         Args:
-            origins: (N,3)
+            origins: (N,3) world coordinates
             directions: (N,3)
 
         Returns:
-            Open3D RaycastingScene.RaycastResult with the following keys:
-
-        t_hit is the distance to the intersection. The unit is defined by the
-            length of the ray direction. If no intersection this is inf
-        geometry_ids gives the id of the geometry hit by the ray.
-            If no geometry was hit this is RaycastingScene.INVALID_ID
-        primitive_ids is the triangle index of the triangle that was hit
-            or RaycastingScene.INVALID_ID
-        primitive_uvs is the barycentric coordinates of the intersection
-            point within the triangle.
-        primitive_normals is the normal of the hit triangle.
+            dict of numpy arrays:
+            t_hit is the distance to the intersection (float64). The unit is
+                defined by the length of the ray direction. If no intersection
+                this is inf.
+            primitive_ids is the triangle index of the hit triangle, or
+                MeshBackend.INVALID_ID for a miss.
+            primitive_normals is the normal of the hit triangle.
         """
-        origins = np.asarray(origins, dtype=np.float32)
-        directions = np.asarray(directions, dtype=np.float32)
-        rays = np.hstack((origins, directions)).astype(np.float32)
-        tensor = o3d.core.Tensor(rays, dtype=o3d.core.Dtype.Float32)
-        return self.scene.cast_rays(tensor)
+        ans = self._cast(origins, directions)
+        return {
+            "t_hit": ans["t_hit"].numpy().astype(np.float64),
+            "primitive_ids": ans["primitive_ids"].numpy(),
+            "primitive_normals": ans["primitive_normals"].numpy(),
+        }
 
     def snap_points_along_direction(
         self,
@@ -518,41 +566,21 @@ class MeshBackend(GeometryBackend):
         Returns
         -------
         snapped : (N,3) ndarray
-            Snapped coordinates. Rows are NaN if no intersection exists.
+            Snapped coordinates, row-aligned with `points`. Rows are NaN if no
+            intersection exists (e.g. the point lies outside the mesh extent).
         """
-        points = np.asarray(points, dtype=np.float32)
-        direction = np.asarray(direction, dtype=np.float32)
+        points = np.asarray(points, dtype=np.float64)
+        direction = np.asarray(direction, dtype=np.float64)
 
         norm = np.linalg.norm(direction)
         if norm < 1e-8:
             raise ValueError("direction must have nonzero length")
 
-        direction /= norm
+        direction = direction / norm
+        dirs = np.tile(direction, (len(points), 1))
 
-        n = len(points)
-
-        rays_pos = np.hstack((
-            points,
-            np.tile(direction, (n, 1))
-        )).astype(np.float32)
-
-        rays_neg = np.hstack((
-            points,
-            np.tile(-direction, (n, 1))
-        )).astype(np.float32)
-
-        hit_pos = self.scene.cast_rays(
-            o3d.core.Tensor(rays_pos, dtype=o3d.core.Dtype.Float32)
-        )
-
-        hit_neg = self.scene.cast_rays(
-            o3d.core.Tensor(rays_neg, dtype=o3d.core.Dtype.Float32)
-        )
-
-        t_pos = hit_pos["t_hit"].numpy()
-        t_neg = hit_neg["t_hit"].numpy()
-
-        snapped = np.full_like(points, np.nan)
+        t_pos = self.raycast(points, dirs)["t_hit"]
+        t_neg = self.raycast(points, -dirs)["t_hit"]
 
         valid_pos = np.isfinite(t_pos) & (t_pos <= max_distance)
         valid_neg = np.isfinite(t_neg) & (t_neg <= max_distance)
@@ -571,9 +599,6 @@ class MeshBackend(GeometryBackend):
             points[choose_neg]
             - t_neg[choose_neg, None] * direction
         )
-
-        # remove lingering NaNs (arise when the click is outside mesh extent)
-        snapped = snapped[~np.isnan(snapped).any(axis=1)]
 
         return snapped
 
@@ -621,10 +646,7 @@ if __name__ == "__main__":
     if filename in files:
         cached_mesh = True
         mesh = o3d.io.read_triangle_mesh(filename)
-        tmesh = o3d.t.geometry.TriangleMesh.from_legacy(mesh)
-        scene = o3d.t.geometry.RaycastingScene()
-        scene.add_triangles(tmesh)
-        backend = MeshBackend(scene)
+        backend = MeshBackend.from_triangle_mesh(mesh)
         print(f"[PROC]    Found cached mesh at: {filename}")
         print(
             f"[PROC]      Mesh: {len(mesh.vertices):,} vertices, "
@@ -694,11 +716,7 @@ if __name__ == "__main__":
         mesh.translate(origin)
 
         print("[PROC]    Building Open3D RaycastingScene")
-        tmesh = o3d.t.geometry.TriangleMesh.from_legacy(mesh)
-        tmesh.fill_holes()
-        scene = o3d.t.geometry.RaycastingScene()
-        scene.add_triangles(tmesh)
-        backend = MeshBackend(scene)
+        backend = MeshBackend.from_triangle_mesh(mesh, fill_holes=True)
         o3d.io.write_triangle_mesh(filename, mesh)
         print("[PROC]    Mesh built and cached at: {filename}")
 
@@ -742,6 +760,7 @@ if __name__ == "__main__":
         direction=[0, 0, 1],   # ENU "up"
         max_distance=20.0,
     )
+    clicks = clicks[np.isfinite(clicks).all(axis=1)]  # outside mesh extent
     print(
         f"[PROC] Click bounds (post-snap):\n"
         f"[PROC]    X: {clicks[:,0].min():.2f} -> {clicks[:,0].max():.2f}\n"

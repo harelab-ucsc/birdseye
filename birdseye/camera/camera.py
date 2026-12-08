@@ -44,10 +44,10 @@ class SensorConfigLoader:
                 [0.0, intr["fy"], intr["cy"]],
                 [0.0, 0.0, 1.0],
             ],
-            dtype=np.float32,
+            dtype=np.float64,
         )
         D = np.array([dist["k1"], dist["k2"], dist["p1"], dist["p2"], dist["k3"]])
-        T_cam_ins = np.array(cam["T_cam_ins"], dtype=np.float32)
+        T_cam_ins = np.array(cam["T_cam_ins"], dtype=np.float64)
 
         return CameraConfig(
             name=name,
@@ -98,10 +98,10 @@ class PinholeCameraModel:
                     [0.0, intr["fy"], intr["cy"]],
                     [0.0, 0.0, 1.0],
                 ],
-                dtype=np.float32,
+                dtype=np.float64,
             )
             D = np.array([dist["k1"], dist["k2"], dist["p1"], dist["p2"], dist["k3"]])
-            T_cam_ins = cam_cfg["T_cam_ins"]
+            T_cam_ins = np.asarray(cam_cfg["T_cam_ins"], dtype=np.float64)
             width = res["width"]
             height = res["height"]
             name = cam_cfg.get("frame", "unknown")
@@ -123,11 +123,11 @@ class PinholeCameraModel:
         -------
         dirs_cam : (N,3)
         """
-        pixels = np.asarray(pixels, dtype=np.float32)
+        pixels = np.asarray(pixels, dtype=np.float64)
 
         pix_h = np.column_stack((
             pixels,
-            np.ones(len(pixels), dtype=np.float32)
+            np.ones(len(pixels))
         ))
 
         dirs_cam = (self.Kinv @ pix_h.T).T
@@ -137,35 +137,34 @@ class PinholeCameraModel:
             keepdims=True
         ) + 1e-12
 
-        return dirs_cam.astype(np.float32)
+        return dirs_cam
 
     def image_to_rays(self, pixels, T_cam_world):
         """
-        Vectorized version:
-        pixels: (N,2)
+        Back-project pixels to world rays.
+
+        T_cam_world maps camera coordinates to world coordinates (the camera
+        pose). Computed in float64: world coordinates are UTM-sized, and
+        float32 rounds a northing of ~4e6 m to 0.25 m steps.
+
         returns:
             origins: (N,3)
-            directions: (N,3)
+            directions: (N,3) unit vectors
         """
-        pixels = np.asarray(pixels, dtype=np.float32)
+        dirs_cam = self.pixel_rays(pixels)
 
-        # 1. Backproject to camera frame
-        ones = np.ones((pixels.shape[0], 1), dtype=np.float32)
-        pix_h = np.hstack([pixels, ones])  # (N,3)
-        dirs_cam = (self.Kinv @ pix_h.T).T  # (N,3)
-        dirs_cam /= np.linalg.norm(dirs_cam, axis=1, keepdims=True) + 1e-12
-
-        # 2. Transform to world
         R = T_cam_world[:3, :3]
         t = T_cam_world[:3, 3]
-        origins = np.repeat(t[None, :], dirs_cam.shape[0], axis=0)
+        origins = np.repeat(np.asarray(t, dtype=np.float64)[None, :], dirs_cam.shape[0], axis=0)
         dirs_world = (R @ dirs_cam.T).T
         dirs_world /= np.linalg.norm(dirs_world, axis=1, keepdims=True) + 1e-12
-        return origins.astype(np.float32), dirs_world.astype(np.float32)
+        return origins, dirs_world
 
     # Forward projection (3D -> 2D)
     def world_to_image(self, world_points, T_world_cam):
-        world_points = np.asarray(world_points)
+        """T_world_cam maps world coordinates to camera coordinates, i.e. the
+        inverse of the camera pose T_cam_world used by image_to_rays."""
+        world_points = np.asarray(world_points, dtype=np.float64)
         if world_points.shape[0] == 0:
             return np.zeros((0, 2)), np.zeros((0,), dtype=bool)
 

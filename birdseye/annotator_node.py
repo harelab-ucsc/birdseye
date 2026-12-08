@@ -6,6 +6,7 @@ import cv2
 import os
 import threading
 import time
+import traceback
 
 import numpy as np
 import open3d as o3d
@@ -117,6 +118,7 @@ class AnnotatorNode(Node):
         # --- Geotag / click setup
         self.clicks = None
         self.labels = None
+        self.label_lock = threading.Lock()
         self.clicks_read()
 
         # --- Producer/consumer save queue ---
@@ -138,26 +140,32 @@ class AnnotatorNode(Node):
 
     def clicks_read(self):
         self.get_logger().info(f"Reading clicks CSV: {self.clicks_csv}...")
-        data = []
+        points = []
+        labels = []
         with open(self.clicks_csv) as clicks:
             reader = csv.reader(clicks)
             for line in reader:
                 # returns easting, northing, zone number, zone letter
                 u = utm.from_latlon(float(line[0]), float(line[1]))
-                tag = line[-1][-1]
-                data.append(  # Easting, Northing, Number, Letter, EPS, MSL, tag
-                    [u[0], u[1], u[2], u[3], float(line[2]), float(line[3]), tag]
-                )
-        data = np.array(data)
-        labels = data[:, -1]
-        data = data[:, [0,1,4]]  # east, north, wgs84_altitude
-        data = self.backend.snap_points_along_direction(
-            data,
+                points.append([u[0], u[1], float(line[2])])  # east, north, wgs84_altitude
+                labels.append(line[-1][-1])  # tag
+        points = np.array(points, dtype=np.float64)
+        labels = np.array(labels)
+        points = self.backend.snap_points_along_direction(
+            points,
             direction=[0, 0, 1],   # ENU "up" / NED "down"
             max_distance=20.0,
         )
-        self.clicks = data
-        self.labels = labels
+        # Clicks outside the mesh extent cannot be projected; drop them together
+        # with their tags so the two arrays stay row-aligned.
+        on_mesh = np.isfinite(points).all(axis=1)
+        if not on_mesh.all():
+            self.get_logger().warn(
+                f"    {int((~on_mesh).sum())} of {len(on_mesh)} clicks lie outside "
+                "the mesh extent and are ignored."
+            )
+        self.clicks = points[on_mesh]
+        self.labels = labels[on_mesh]
         self.get_logger().info("    ...Done reading clicks.")
 
 
@@ -176,11 +184,9 @@ class AnnotatorNode(Node):
     def _load_mesh(self):
         self.get_logger().info("Loading mesh...")
         mesh = o3d.io.read_triangle_mesh(self.mesh_filepath)
-        tmesh = o3d.t.geometry.TriangleMesh.from_legacy(mesh)
-        scene = o3d.t.geometry.RaycastingScene()
-        scene.add_triangles(tmesh)
+        backend = MeshBackend.from_triangle_mesh(mesh)
         self.get_logger().info("    ...Done loading mesh.")
-        return MeshBackend(scene), mesh
+        return backend, mesh
 
     def _get_msg_time(self, msg):
         try:
@@ -226,6 +232,12 @@ class AnnotatorNode(Node):
             try:
                 msg = item
                 self.post_process(msg)
+            except Exception:
+                # Keep the worker alive: an uncaught exception would end this
+                # thread and silently shrink the pool.
+                self.get_logger().error(
+                    f"post_process failed:\n{traceback.format_exc()}"
+                )
             finally:
                 elapsed = time.perf_counter() - start
                 self.get_logger().info(
@@ -277,13 +289,6 @@ class AnnotatorNode(Node):
 
             # TODO: all-black image filter
 
-            # Apply flat-field correction
-            gain = np.load("/home/mwmaster/catch/ffc_rgb1/ffc_gain_cam0.npy")
-            # real = real.astype(np.float32)
-            # real *= gain
-
-            # real = np.clip(real, 0, 255).astype(np.uint8)
-
             synth = proj.render(T_cam_world)
             cv2.imwrite(os.path.join(self.save_dir,'real.png'), real)
             cv2.imwrite(os.path.join(self.save_dir,'norm.png'), synth.normals)
@@ -291,7 +296,7 @@ class AnnotatorNode(Node):
             # TODO: hloc localization process
 
             # --- Annotate; diagnostic comparative for w/ and w/o register ---
-            # TODO: annotate is not thread safe
+            # annotate() serializes writes across the save workers
             tags = self.labels[visible]
             pix = pixels[visible]
             labels = np.hstack((pix, tags[:, None]))
@@ -338,9 +343,9 @@ class AnnotatorNode(Node):
             size=N
         )
 
-        best_score = np.inf
-        best_pose = T_cam_world
         T = np.linalg.inv(T_cam_world)
+        best_score = np.inf
+        best_pose = T
 
         for xi in xis:
 
@@ -350,7 +355,7 @@ class AnnotatorNode(Node):
                 xi
             )
 
-            synth_candidate = proj.render(T_candidate)
+            synth_candidate = proj.render(np.linalg.inv(T_candidate))
             H, W, D = synth_candidate.normals.shape
 
             u = synth_candidate.contour_pixels[:,0].astype(np.int32)
@@ -604,7 +609,7 @@ class AnnotatorNode(Node):
         )
         return T, r, kps
 
-    def gradient_descent_backend(self, T_cam_world, dist):
+    def gradient_descent_backend(self, proj, T_cam_world, dist, synth):
         self.get_logger().info(
             f" Not implemented error: 'gradient-descent'"
             "backend is not implemented.\n"
@@ -643,24 +648,17 @@ class AnnotatorNode(Node):
         if save_name is None:
             save_name = self.label_save_name
 
-        with open(save_name, "a") as f:
-            lines = []
-            for label in labels:
-                line = f"{img_file} "
+        lines = []
+        for label in labels:
+            try:  # if label is an iterable
+                vals = ",".join([str(x) for x in label])
+            except TypeError:  # else
+                vals = str(label)
+            lines.append(f"{img_file} {vals}\n")
 
-                try:  # if label is an iterable
-                    vals = ",".join([str(x) for x in label])
-                    # print(vals)
-                except TypeError:  # else
-                    vals = str(label)
-
-                line += vals
-                line += "\n"
-                f.write(line)
-                # print(
-                #     f"[PROC]    Annotation saved to {save_name}.txt:\n"
-                #     f"[PROC]        {line}"
-                # )
+        # Eight save workers append to the same file.
+        with self.label_lock, open(save_name, "a") as f:
+            f.writelines(lines)
 
     def _queue_watchdog(self):
         while rclpy.ok():

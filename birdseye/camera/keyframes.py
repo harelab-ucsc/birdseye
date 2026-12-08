@@ -50,9 +50,10 @@ class TriangleCoverageKeyframeSelector:
             dirs,
         )
 
-        tri_ids = result["primitive_ids"].numpy()
+        tri_ids = result["primitive_ids"]
 
-        valid = tri_ids >= 0
+        # primitive_ids is uint32; misses carry INVALID_ID, so `>= 0` keeps them
+        valid = tri_ids != self.engine.backend.INVALID_ID
         visible_triangles = tri_ids[valid]
 
         if len(visible_triangles) == 0:
