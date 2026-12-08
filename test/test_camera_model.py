@@ -40,7 +40,7 @@ def test_world_to_image_consistency():
             [-1, 0, 0],
         ]
     )
-    pixels, in_front = cam.world_to_image(pts, T_cam_world)
+    pixels, in_front = cam.world_to_image(pts, np.linalg.inv(T_cam_world))
     assert np.all(in_front)
 
     origins, dirs = cam.image_to_rays(pixels, T_cam_world)

@@ -12,7 +12,7 @@ def test_flat_world_intersection():
     origins, dirs = cam.image_to_rays(pixels, T_cam_world)
     result = backend.raycast(origins, dirs)
 
-    test = origins + result["t_hit"].numpy() * dirs
+    test = origins + result["t_hit"] * dirs
     assert test.shape == (1, 3)
     # camera at z=10 looking down → ground hit must be z=0
     assert np.isclose(test[0, 2], 0.0, atol=1e-6)
@@ -26,7 +26,7 @@ def test_image_to_world_consistency():
     origins, dirs = cam.image_to_rays(pixels, T_cam_world)
     result = backend.raycast(origins, dirs)
 
-    test = origins + result["t_hit"].numpy() * dirs
+    test = origins + result["t_hit"] * dirs
     assert test.shape[0] == len(pixels)
     assert test.shape[1] == 3
 
@@ -42,8 +42,8 @@ def test_projection_consistency():
     origins, dirs = cam.image_to_rays(pixels, T_cam_world)
     result = backend.raycast(origins, dirs)
 
-    test = origins + result["t_hit"].numpy() * dirs
-    reproject, in_front = cam.world_to_image(test, T_cam_world)
+    test = origins + result["t_hit"] * dirs
+    reproject, in_front = cam.world_to_image(test, np.linalg.inv(T_cam_world))
     assert reproject.shape == (1, 2)
     assert np.allclose(reproject[0], pixels[0], atol=1e-3)
 
@@ -54,7 +54,7 @@ def test_mesh_raycast_hit():
     origins = np.array([[0, 0, 10]])
     dirs = np.array([[0, 0, -1]])
     result = backend.raycast(origins, dirs)
-    t_hit = result["t_hit"].numpy()
+    t_hit = result["t_hit"]
     assert np.isfinite(t_hit[0])
     assert np.isclose(t_hit[0], 10.0, atol=1e-2)
 
@@ -65,5 +65,5 @@ def test_mesh_raycast_miss():
     origins = np.array([[0, 0, 10]])
     dirs = np.array([[1, 0, 0]])
     result = backend.raycast(origins, dirs)
-    t_hit = result["t_hit"].numpy()
+    t_hit = result["t_hit"]
     assert np.isinf(t_hit[0])
