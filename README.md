@@ -16,8 +16,8 @@ birdsEye is a ROS 2 (`ament_python`) package for human-in-the-loop geospatial an
 - `birdseye/annotator_node.py` — `AnnotatorNode`, the ROS 2 annotation node.
 - `birdseye/hloc_localizer.py` — `HlocLocalizationNode`, a ROS 2 node for hloc-based visual localization.
 - `birdseye/PathPlanner/` — flight-plan generation from surveyed clicks (`GPS_path_planner.py`, `kml_filegen.py`, `plan_filegen.py`).
-- `birdseye/cnn/` — tile/frame loaders, dataset generator, training and tiled inference.
-- `scripts/` — bag utilities (`images_from_bag.py`, `ffc_from_bag.py` flat-field correction, `altimetry_DEM.py`) and `gen_leg_masks.py` (static drone-leg occlusion masks for COLMAP).
+- `birdseye/cnn/` — tile/frame loaders, heatmap detector (`generator.py`, EfficientNetV2-B3 + `heatmap_head_deep`; loads the manuscript checkpoints), training and tiled inference.
+- `scripts/` — bag utilities (`images_from_bag.py`, `ffc_from_bag.py` flat-field correction, `altimetry_DEM.py`), `gen_leg_masks.py` (static drone-leg occlusion masks for COLMAP), pose-to-pixel uncertainty propagation and design-bound analysis (`pose_uncertainty_prop.py`, `design_bound_lp.py`, `design_bound_ablation.py`; see `design_bound_lp.md`), and `wilson_intervals.py` (Wilson score intervals).
 
 ## Usage
 
