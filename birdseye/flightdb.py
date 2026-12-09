@@ -116,6 +116,23 @@ class Flight:
             self.frames[camera].radalt[i],
         )
 
+    def project(self, camera, i, points):
+        """World points (N,3) -> pixels of the stored image of frame ``i`` and
+        an in-front mask. Distortion is applied unless the images are rectified."""
+        cam = self.cameras[camera]
+        D = None if cam.rectified else cam.D
+        return conventions.project(cam.K, self.cam_to_world(camera, i), points, D=D)
+
+    def backproject(self, camera, i, pixels):
+        """Pixels of the stored image of frame ``i`` -> world points (N,3) on
+        the radar flat-ground plane (NaN where a ray misses it)."""
+        cam = self.cameras[camera]
+        T_ins_ned = self.ins_to_ned(camera, i)
+        T_cam_world = conventions.cam_to_world(conventions.ins_to_world(T_ins_ned), cam.T_cam_ins)
+        plane_z = conventions.ground_z(T_cam_world, T_ins_ned, self.frames[camera].radalt[i])
+        D = None if cam.rectified else cam.D
+        return conventions.backproject_to_plane(cam.K, T_cam_world, pixels, plane_z, D=D)
+
 
 # --------------------------------------------------------------------------
 # Reading

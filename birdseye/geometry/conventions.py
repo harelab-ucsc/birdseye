@@ -80,20 +80,51 @@ def world_to_cam_points(T_cam_world, points):
     return (points - t) @ R  # row form of R^T (p - t)
 
 
-def distort(xy, D):
-    """Apply plumb-bob distortion to normalized image coordinates (N,2).
-
-    ``D`` is in OpenCV order ``[k1, k2, p1, p2]`` or ``[k1, k2, p1, p2, k3]``.
-    """
+def _distortion_terms(xy, D):
+    """Radial factor (N,) and tangential offsets (N,), (N,) of the plumb-bob model."""
     k1, k2, p1, p2 = D[:4]
     k3 = D[4] if len(D) > 4 else 0.0
     x = xy[:, 0]
     y = xy[:, 1]
     r2 = x * x + y * y
     radial = 1.0 + k1 * r2 + k2 * r2**2 + k3 * r2**3
-    xd = x * radial + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x)
-    yd = y * radial + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y
-    return np.column_stack((xd, yd))
+    dx = 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x)
+    dy = p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y
+    return radial, dx, dy
+
+
+def distort(xy, D):
+    """Apply plumb-bob distortion to normalized image coordinates (N,2).
+
+    ``D`` is in OpenCV order ``[k1, k2, p1, p2]`` or ``[k1, k2, p1, p2, k3]``.
+    """
+    radial, dx, dy = _distortion_terms(xy, D)
+    return np.column_stack((xy[:, 0] * radial + dx, xy[:, 1] * radial + dy))
+
+
+def undistort(xy_distorted, D, iterations=100, tol=1e-12):
+    """Inverse of ``distort`` on normalized image coordinates (N,2).
+
+    The same fixed-point iteration as OpenCV's ``undistortPoints``:
+    x <- (x_d - tangential(x)) / radial(x), repeated until ``distort(x)``
+    reproduces the input to ``tol`` or ``iterations`` rounds have run.
+    (v1 used ``cv2.undistortPointsIter`` with 100 rounds and a 0.003 px stop.)
+    """
+    xy_d = np.asarray(xy_distorted, dtype=np.float64).reshape(-1, 2)
+    xy = xy_d.copy()
+    for _ in range(iterations):
+        radial, dx, dy = _distortion_terms(xy, D)
+        xy = np.column_stack(((xy_d[:, 0] - dx) / radial, (xy_d[:, 1] - dy) / radial))
+        if np.max(np.abs(distort(xy, D) - xy_d), initial=0.0) < tol:
+            break
+    return xy
+
+
+def undistort_pixels(K, D, pixels):
+    """Distorted pixels (N,2) -> pixels of the rectified image with the same K."""
+    pixels = np.asarray(pixels, dtype=np.float64).reshape(-1, 2)
+    xy = undistort((pixels - K[:2, 2]) / np.diag(K)[:2], D)
+    return xy * np.diag(K)[:2] + K[:2, 2]
 
 
 def project(K, T_cam_world, points, D=None):
@@ -122,15 +153,18 @@ def ground_z(T_cam_world, T_ins_ned, radalt):
     return T_cam_world[2, 3] - abs(radalt * T_ins_ned[2, 2])
 
 
-def backproject_to_plane(K, T_cam_world, pixels, plane_z):
-    """Undistorted pixels (N,2) -> world points (N,3) on the plane z = plane_z.
+def backproject_to_plane(K, T_cam_world, pixels, plane_z, D=None):
+    """Pixels (N,2) -> world points (N,3) on the plane z = plane_z.
 
-    Rows whose ray does not reach the plane in front of the camera are NaN.
-    Rectified images need no undistortion; distorted images must be
-    undistorted before calling this.
+    Pass ``D`` only for images that are not rectified; their pixels are
+    undistorted first. Rows whose ray does not reach the plane in front of the
+    camera are NaN.
     """
-    pixels = np.atleast_2d(np.asarray(pixels, dtype=np.float64))
-    rays_cam = np.column_stack((pixels, np.ones(len(pixels)))) @ np.linalg.inv(K).T
+    pixels = np.asarray(pixels, dtype=np.float64).reshape(-1, 2)
+    xy = (pixels - K[:2, 2]) / np.diag(K)[:2]
+    if D is not None:
+        xy = undistort(xy, D)
+    rays_cam = np.column_stack((xy, np.ones(len(xy))))
     rays_world = rays_cam @ T_cam_world[:3, :3].T
     center = T_cam_world[:3, 3]
     with np.errstate(divide="ignore", invalid="ignore"):

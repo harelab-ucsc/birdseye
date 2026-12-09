@@ -72,6 +72,32 @@ def test_backproject_round_trip_at_utm_scale():
     assert np.allclose(reprojected, pixels, atol=1e-6)
 
 
+def test_undistort_inverts_distort_like_opencv():
+    D = np.array([-0.28, 0.08, 0.0007, -0.0004, 0.01])
+    pixels = np.array([[0.0, 0.0], [1279.0, 799.0], [640.0, 400.0], [100.0, 700.0], [1200.5, 33.25]])
+    ours = cv.undistort_pixels(K, D, pixels)
+    criteria = (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 200, 1e-10)
+    if hasattr(cv2, "undistortPointsIter"):
+        ref = cv2.undistortPointsIter(pixels, K, D, None, K, criteria)
+    else:
+        ref = cv2.undistortPoints(pixels, K, D, R=None, P=K, criteria=criteria)
+    assert np.allclose(ours, np.squeeze(ref), atol=1e-6)
+    xy = (ours - K[:2, 2]) / np.diag(K)[:2]
+    redistorted = cv.distort(xy, D) * np.diag(K)[:2] + K[:2, 2]
+    assert np.allclose(redistorted, pixels, atol=1e-8)
+
+
+def test_backproject_with_distortion_inverts_project_with_distortion():
+    D = np.array([-0.28, 0.08, 0.0007, -0.0004, 0.0])
+    _, T_cam_world = oblique_pose()
+    rng = np.random.default_rng(1)
+    ground = np.column_stack((E + rng.uniform(-8, 8, 50), N + rng.uniform(-8, 8, 50), np.full(50, 100.0)))
+    pixels, in_front = cv.project(K, T_cam_world, ground, D=D)
+    assert in_front.all()
+    back = cv.backproject_to_plane(K, T_cam_world, pixels, 100.0, D=D)
+    assert np.max(np.abs(back - ground)) < 1e-6
+
+
 def test_backproject_rejects_rays_that_miss_the_plane():
     _, T_cam_world = oblique_pose()
     above = cv.backproject_to_plane(K, T_cam_world, [[640.0, 400.0]], H + 50.0)
