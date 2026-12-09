@@ -23,6 +23,7 @@ setup(
     entry_points={
         "console_scripts": [
             "annotator_node = birdseye.annotator_node:main",
+            "flight_db_node = birdseye.flight_db_node:main",
         ],
     },
 )
