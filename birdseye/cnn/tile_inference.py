@@ -148,9 +148,11 @@ def heatmap_detections(heatmap, thresh, blur=True, min_area=10, confidence=True)
                 cy = int(M["m01"] / M["m00"])
                 detections.append((cx, cy))
                 if confidence:
-                    mask = np.zeros(heatmap.shape, np.uint8)
-                    cv2.drawContours(mask, [cnt], -1, 1, -1)
-                    confidences.append(float(heatmap[mask == 1].max()))
+                    # Peak inside the filled contour, rasterized in its bounding box only.
+                    x, y, w, h = cv2.boundingRect(cnt)
+                    mask = np.zeros((h, w), np.uint8)
+                    cv2.drawContours(mask, [cnt], -1, 1, -1, offset=(-x, -y))
+                    confidences.append(float(heatmap[y:y + h, x:x + w][mask == 1].max()))
     return detections, confidences, binary
 
 
