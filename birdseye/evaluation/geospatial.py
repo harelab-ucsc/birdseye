@@ -1,6 +1,6 @@
 """Geospatial evaluation, ported from v1 ``birdseye.py``.
 
-This part defines which points count as *in view* of a frame:
+Which points count as *in view* of a frame:
 
 - ``bound``: the image rectangle shrunk by a buffer, as v1's
   ``_2DFrameVertices`` / ``_2DInnerBound`` / ``_2DOuterBound``
@@ -11,10 +11,22 @@ This part defines which points count as *in view* of a frame:
 - ``in_quad``: v1 ``inQuadrilateralCheck`` (:429-444), vectorized.
 - ``in_view``: the one visibility test used everywhere (labels, metrics).
 
-Clustering and the recall / GMCF / mAP metrics will follow in this module.
+How detections on the ground score against the clicks (all horizontal, in m):
+
+- ``dbscan_predict`` (:78) and ``s2d`` (``diff(..., 's2d')``, :102): cluster
+  the detections with DBSCAN and assign each click to a cluster; recall is the
+  fraction of clicks assigned, GMCF the fraction of clusters with a click.
+- ``dbscan_filter`` (:530): the clusters themselves, noise removed.
+- ``geospatial_ap`` (``compute_geospatial_mAP``, :555): greedy matching of
+  confidence-ranked detections to clicks, v1's AP and a 101-point AP.
 """
 
+from collections import Counter
+
 import numpy as np
+from sklearn.cluster import DBSCAN
+from sklearn.metrics import auc, precision_recall_curve
+from sklearn.neighbors import NearestNeighbors
 
 from birdseye.geometry import conventions
 
@@ -76,3 +88,129 @@ def in_view(flight, camera, i, world_points, buffer_px):
     pixels, in_front = flight.project(camera, i, world_points)
     quad = camera_bound(flight.cameras[camera], buffer_px)
     return pixels, in_front & in_quad(quad, pixels)
+
+
+def _horizontal(points):
+    """(N,2) or (N,3) points, a list or an array, possibly empty -> (N,2) E, N."""
+    points = np.asarray(points, dtype=np.float64)
+    return points.reshape(-1, points.shape[-1])[:, :2] if points.size else np.empty((0, 2))
+
+
+def dbscan_predict(clustering, fit_data, new_data, eps):
+    """Cluster label (or -1) for each point of ``new_data``, given a DBSCAN
+    ``clustering`` fitted on ``fit_data``.
+
+    A new point takes the most common label among the core samples within
+    ``eps`` of it (ties: the label met first), or -1 if there are none. If
+    the clustering has no core samples every point gets -1 (v1 raised there).
+    """
+    new_data = np.asarray(new_data, dtype=np.float64)
+    core_points = fit_data[clustering.core_sample_indices_]
+    core_labels = clustering.labels_[clustering.core_sample_indices_]
+    if len(core_points) == 0:
+        return np.full(len(new_data), -1)
+    neighbors = NearestNeighbors(radius=eps).fit(core_points).radius_neighbors(new_data, return_distance=False)
+    return np.array(
+        [-1 if len(idx) == 0 else Counter(core_labels[idx]).most_common(1)[0][0] for idx in neighbors]
+    )
+
+
+def s2d(clicks, detections, eps=0.2, eps_predict=0.35, min_samples=10):
+    """Score ground detections against clicks: v1 ``diff(clicks, dets, 's2d')``
+    with the results returned instead of printed.
+
+    The detections (E, N) are clustered with DBSCAN(eps, min_samples); each
+    click joins the cluster of its core neighbors within ``eps_predict``.
+
+    Returns a dict:
+      recall            clicks in a cluster / clicks
+      gmcf              clusters with a click / clusters (0 without clusters)
+      hits, n_clicks, n_clusters, matched_clusters
+      labels            (N_det,) DBSCAN label of each detection (-1 noise)
+      click_labels      (N_click,) cluster of each click (-1 none)
+
+    With no detections, recall and gmcf are 0 (v1 returned 0.0).
+    """
+    clicks = _horizontal(clicks)
+    if len(clicks) == 0:
+        raise ValueError("no clicks to score against")
+    detections = _horizontal(detections)
+    if len(detections) == 0:
+        labels, click_labels = np.empty(0, dtype=int), np.full(len(clicks), -1)
+    else:
+        clustering = DBSCAN(eps=eps, min_samples=min_samples).fit(detections)
+        labels = clustering.labels_
+        click_labels = dbscan_predict(clustering, detections, clicks, eps_predict)
+    n_clusters = len(set(labels.tolist()) - {-1})
+    matched = len(set(click_labels.tolist()) - {-1})
+    hits = int(np.sum(click_labels != -1))
+    return {
+        "recall": hits / len(clicks),
+        "gmcf": matched / n_clusters if n_clusters else 0.0,
+        "hits": hits,
+        "n_clicks": len(clicks),
+        "n_clusters": n_clusters,
+        "matched_clusters": matched,
+        "labels": labels,
+        "click_labels": click_labels,
+    }
+
+
+def dbscan_filter(points, eps=0.5, min_samples=3):
+    """DBSCAN clusters of ``points`` (N,3) as a list of (k,3) arrays, noise
+    removed, in label order."""
+    points = np.asarray(points, dtype=np.float64)
+    if len(points) == 0:
+        return []
+    labels = DBSCAN(eps=eps, min_samples=min_samples).fit(points).labels_
+    return [points[labels == label] for label in sorted(set(labels.tolist()) - {-1})]
+
+
+def geospatial_ap(detections, confidences, clicks, match_radius=0.35):
+    """Average precision of confidence-ranked ground detections.
+
+    Detections are taken in descending confidence (v1's ``np.argsort``
+    order). Each is a true positive if its nearest click (E, N) is within
+    ``match_radius`` and not yet matched, otherwise a false positive; a
+    detection whose nearest click is taken is not tried on the next one.
+
+    Returns a dict:
+      ap_v1      v1's value: ``auc`` of sklearn's precision-recall curve on
+                 these TP/FP flags. Its recall is relative to the matched
+                 clicks, not to all clicks, so missed clicks do not lower it.
+                 NaN without true positives.
+      ap101      101-point interpolated AP with recall over all clicks.
+      precision, recall   (N_det,) after each ranked detection (recall over
+                 all clicks)
+      tp         (N_det,) bool, in ranked order
+      order      (N_det,) ranked detection indices
+    """
+    detections = _horizontal(detections)
+    confidences = np.asarray(confidences, dtype=np.float64)
+    clicks = _horizontal(clicks)
+    if len(clicks) == 0:
+        raise ValueError("no clicks to score against")
+    order = np.argsort(-confidences)
+    matched = np.zeros(len(clicks), dtype=bool)
+    tp = np.zeros(len(order), dtype=bool)
+    for k, det in enumerate(detections[order]):
+        dists = np.linalg.norm(clicks - det[:2], axis=1)
+        nearest = np.argmin(dists)
+        if dists[nearest] <= match_radius and not matched[nearest]:
+            tp[k] = matched[nearest] = True
+
+    cum_tp = np.cumsum(tp)
+    precision = cum_tp / np.arange(1, len(tp) + 1)
+    recall = cum_tp / len(clicks)
+    levels = np.linspace(0.0, 1.0, 101)
+    # Interpolated precision at recall r: the best precision at any recall >= r.
+    best_after = np.maximum.accumulate(precision[::-1])[::-1] if len(tp) else precision
+    first = np.searchsorted(recall, levels, side="left")
+    ap101 = float(np.mean([best_after[i] if i < len(tp) else 0.0 for i in first]))
+
+    if tp.any():
+        p, r, _ = precision_recall_curve(tp.astype(int), confidences[order])
+        ap_v1 = float(auc(r, p))
+    else:
+        ap_v1 = float("nan")
+    return {"ap_v1": ap_v1, "ap101": ap101, "precision": precision, "recall": recall, "tp": tp, "order": order}

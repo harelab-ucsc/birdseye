@@ -1,5 +1,11 @@
+from collections import Counter
+
 import cv2
 import numpy as np
+import pytest
+from sklearn.cluster import DBSCAN
+from sklearn.metrics import auc, precision_recall_curve
+from sklearn.neighbors import NearestNeighbors
 
 from birdseye.evaluation import geospatial as gs
 
@@ -91,3 +97,169 @@ def test_in_view(down_flight):
     mirror_px, mirror_mask = gs.in_view(down_flight, "rgb_1", 0, [2 * center - visible], 0.0)
     assert np.allclose(mirror_px[0], pixels[mask][0])
     assert not mirror_mask[0]
+
+
+# --- v1 reference code, verbatim from v1.0.0:birdseye/birdseye.py -----------
+# (dbscan_predict :78, diff :102, dbscan_filter :530 and compute_geospatial_mAP
+# :555 with `self` and the plotting/printing lines at the end removed)
+
+def v1_dbscan_predict(clustering, fit_data, new_data, eps):
+    core_samples_mask = np.zeros_like(clustering.labels_, dtype=bool)
+    core_samples_mask[clustering.core_sample_indices_] = True
+    core_points = fit_data[core_samples_mask]
+    core_labels = clustering.labels_[core_samples_mask]
+
+    nn = NearestNeighbors(radius=eps)
+    nn.fit(core_points)
+    neighbors = nn.radius_neighbors(new_data, return_distance=False)
+
+    predicted_labels = []
+    for indices in neighbors:
+        if len(indices) == 0:
+            predicted_labels.append(-1)
+        else:
+            neighbor_labels = core_labels[indices]
+            majority_label = Counter(neighbor_labels).most_common(1)[0][0]
+            predicted_labels.append(majority_label)
+    return np.array(predicted_labels)
+
+
+def v1_diff_s2d(ref, test, eps=0.2, eps_predict=0.35, min_samples=10):
+    ref = np.array(ref)
+    if ref.shape[-2] > 2:
+        ref = ref[:, :2]
+    test = np.array(test)
+    if test.shape[-1] > 2:
+        test = test[:, :2]
+    clustering = DBSCAN(eps=eps, min_samples=min_samples).fit(test)
+    ref_labels = v1_dbscan_predict(clustering, test, ref, eps_predict)
+    hits = np.sum(ref_labels != -1)
+    clusts = set(clustering.labels_) - {-1}
+    print(f'{hits} ref points of {len(ref)} matched to clusters, hit ratio: {hits/len(ref)}')
+    print(f' --> {len(set(ref_labels) - {-1})} clusters of {len(clusts)} total detection clusters')
+    return ref_labels
+
+
+def v1_dbscan_filter(points, eps=0.5, min_samples=3):
+    if len(points) == 0:
+        return []
+    points_np = np.array(points)
+    clustering = DBSCAN(eps=eps, min_samples=min_samples).fit(points_np)
+    labels = clustering.labels_
+    clusters = []
+    for label in set(labels):
+        if label == -1:
+            continue  # Skip noise
+        cluster_points = points_np[labels == label].tolist()
+        clusters.append(cluster_points)
+    return clusters
+
+
+def v1_compute_geospatial_mAP(detections, confidences, geotags, match_radius=0.35):
+    if len(detections) == 0 or len(geotags) == 0:
+        return 0.0, [], [], []
+    detections = np.array(detections)
+    confidences = np.array(confidences)
+    sorted_idx = np.argsort(-confidences)
+    detections = detections[sorted_idx]
+    confidences = confidences[sorted_idx]
+    matched = np.zeros(len(geotags), dtype=bool)
+    y_true = []
+    y_scores = []
+    for det, score in zip(detections, confidences):
+        dists = np.linalg.norm(geotags - det[:2], axis=1)
+        match_idx = np.argmin(dists)
+        if dists[match_idx] <= match_radius and not matched[match_idx]:
+            y_true.append(1)
+            matched[match_idx] = True
+        else:
+            y_true.append(0)
+        y_scores.append(score)
+    precision, recall, thresholds = precision_recall_curve(y_true, y_scores)
+    ap = auc(recall, precision)
+    return ap, precision, recall, thresholds
+
+
+# --- synthetic detections ----------------------------------------------------
+
+def synthetic_scene(seed):
+    """40 clicks; 60% of them detected as tight clusters (some with a stray
+    second cluster nearby), 10 false clusters, 60 scattered false detections.
+    Detections are (E, N, h) at UTM scale with confidences."""
+    rng = np.random.default_rng(seed)
+    origin = np.array([584113.7441, 4093381.8420])
+    clicks = origin + rng.uniform(0, 50, size=(40, 2))
+    dets = []
+    for c in clicks[:24]:
+        dets.append(c + rng.normal(0, 0.06, size=(rng.integers(5, 25), 2)))
+        if rng.random() < 0.3:
+            dets.append(c + [0.3, 0.0] + rng.normal(0, 0.05, size=(12, 2)))
+    for c in origin + rng.uniform(0, 50, size=(10, 2)):
+        dets.append(c + rng.normal(0, 0.06, size=(15, 2)))
+    dets.append(origin + rng.uniform(0, 50, size=(60, 2)))
+    dets = np.vstack(dets)
+    dets = np.column_stack([dets, 100.0 + rng.normal(0, 0.1, len(dets))])
+    conf = rng.uniform(0.03, 1.0, len(dets))
+    conf[5] = conf[6]  # a tie
+    return clicks, dets, conf
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+@pytest.mark.parametrize("eps, eps_predict, min_samples", [(0.2, 0.35, 10), (0.2, 0.05, 10), (0.5, 0.35, 3)])
+def test_s2d_matches_v1_diff(capsys, seed, eps, eps_predict, min_samples):
+    clicks, dets, _ = synthetic_scene(seed)
+    ref_labels = v1_diff_s2d(clicks, dets, eps, eps_predict, min_samples)
+    line1, line2 = capsys.readouterr().out.splitlines()
+    hits, n_ref = int(line1.split()[0]), int(line1.split()[4])
+    ratio = float(line1.split("hit ratio: ")[1])
+    matched, n_clusters = int(line2.split()[1]), int(line2.split()[4])
+
+    res = gs.s2d(clicks, dets, eps, eps_predict, min_samples)
+    assert np.array_equal(res["click_labels"], ref_labels)
+    assert (res["hits"], res["n_clicks"], res["recall"]) == (hits, n_ref, ratio)
+    assert (res["matched_clusters"], res["n_clusters"]) == (matched, n_clusters)
+    assert res["gmcf"] == matched / n_clusters
+    assert 0 < res["recall"] < 1 and 0 < res["gmcf"] < 1
+
+
+def test_s2d_edge_cases():
+    clicks = np.array([[0.0, 0.0], [5.0, 5.0]])
+    none = gs.s2d(clicks, np.empty((0, 3)))
+    assert (none["recall"], none["gmcf"], none["n_clusters"]) == (0.0, 0.0, 0)
+    sparse = gs.s2d(clicks, [[0.0, 0.0, 1.0], [0.05, 0.0, 1.0]])  # no core samples
+    assert list(sparse["click_labels"]) == [-1, -1] and sparse["recall"] == 0.0
+    with pytest.raises(ValueError):
+        gs.s2d([], [[0.0, 0.0]])
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_dbscan_filter_matches_v1(seed):
+    _, dets, _ = synthetic_scene(seed)
+    ours = gs.dbscan_filter(dets, eps=0.2, min_samples=10)
+    v1 = v1_dbscan_filter(dets.tolist(), eps=0.2, min_samples=10)
+    assert sorted(map(lambda c: sorted(map(tuple, c.tolist())), ours)) == sorted(
+        map(lambda c: sorted(map(tuple, c)), v1)
+    )
+    assert gs.dbscan_filter([]) == []
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_geospatial_ap_matches_v1(seed):
+    clicks, dets, conf = synthetic_scene(seed)
+    ap, _, _, _ = v1_compute_geospatial_mAP(dets, conf, clicks, 0.35)
+    res = gs.geospatial_ap(dets, conf, clicks, 0.35)
+    assert res["ap_v1"] == ap
+    assert res["tp"].sum() <= 24 and 0 < res["ap101"] < 1
+
+
+def test_ap101_counts_missed_clicks_and_v1_ap_does_not():
+    clicks = np.column_stack([np.arange(10.0) * 10, np.zeros(10)])
+    perfect = gs.geospatial_ap(clicks, np.linspace(1, 0.5, 10), clicks)
+    assert perfect["ap101"] == 1.0 and perfect["ap_v1"] == 1.0
+    half = gs.geospatial_ap(clicks[:5], np.linspace(1, 0.5, 5), clicks)
+    assert half["ap101"] == pytest.approx(51 / 101)  # recall levels 0..0.5 at precision 1
+    assert half["ap_v1"] == 1.0
+    # Greedy: a second detection on an already matched click is a false positive.
+    dup = gs.geospatial_ap(np.vstack([clicks[:1], clicks[:1]]), [0.9, 0.8], clicks)
+    assert list(dup["tp"]) == [True, False]
+    assert np.isnan(gs.geospatial_ap([[500.0, 500.0]], [0.9], clicks)["ap_v1"])
