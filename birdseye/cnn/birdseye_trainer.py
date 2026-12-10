@@ -4,7 +4,7 @@ import pickle
 import json
 import tensorflow as tf
 import tensorflow.keras.backend as K
-from tile_loader import TileLoader
+from tile_loader import TileLoader, Augmentation
 from tile_loader import get_class_weights as tile_weights
 from frame_loader import FrameLoader
 from frame_loader import get_class_weights as frame_weights
@@ -77,6 +77,7 @@ class BirdsEyeTrainer:
             include_negatives=self.config.get("include_negatives", True),
             balance_ratio=config.get("balance_ratio", 1.0),
             negative_mode=self.config.get("negative_mode", "random"),
+            augmentation=Augmentation(**config.get("augmentation", {})),
         )
         self.frame_loader = FrameLoader(
             image_size=(self.IMG_HEIGHT, self.IMG_WIDTH))

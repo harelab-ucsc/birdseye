@@ -56,11 +56,23 @@ def read_labels(path):
     return Labels(np.array(frame_idx, dtype=np.int64), image_path, rows[:, :2], rows[:, 2])
 
 
-def write_labels(path, labels):
-    """Write ``labels`` to ``path`` (overwriting it)."""
-    with open(path, "w") as f:
+def write_labels(path, labels, append=False):
+    """Write ``labels`` to ``path`` (overwriting it, or appending)."""
+    with open(path, "a" if append else "w") as f:
         for idx, img, (x, y), value in zip(labels.frame_idx, labels.image_path, labels.xy, labels.value):
             f.write(f"{int(idx)} {img} {float(x)!r},{float(y)!r},{float(value)!r}\n")
+
+
+def resolve_frames(flight, camera, labels):
+    """``labels`` with each frame index set from its image file name (for
+    files written with unknown indices, -1). ValueError for an image that is
+    not in the flight."""
+    index = {os.path.basename(p): i for i, p in enumerate(flight.frames[camera].image_path)}
+    missing = [p for p in labels.image_path if os.path.basename(p) not in index]
+    if missing:
+        raise ValueError(f"{len(missing)} rows name images not in the flight, e.g. {missing[0]}")
+    frame_idx = np.array([index[os.path.basename(p)] for p in labels.image_path], dtype=np.int64)
+    return Labels(frame_idx, labels.image_path, labels.xy, labels.value)
 
 
 def write_detections(path, labels):
@@ -124,6 +136,8 @@ def to_ground(flight, camera, labels, frames=None):
     keep = None if frames is None else set(frames)
     world = np.full((len(labels), 3), np.nan)
     for i in np.unique(labels.frame_idx):
+        if i < 0:
+            raise ValueError("rows with an unknown frame index (-1): use resolve_frames first")
         rows = np.flatnonzero(labels.frame_idx == i)
         stored = os.path.basename(stored_paths[i])
         for r in rows:

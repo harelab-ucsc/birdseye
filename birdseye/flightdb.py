@@ -246,6 +246,32 @@ def _table_exists(con, table):
     return row is not None
 
 
+def frame_index(path, camera, image_name):
+    """Frame index of the image file ``image_name`` in ``camera``'s images
+    table of the database at ``path`` (directory or .db), or None if the
+    database, the table or the image is not there (yet). Works on any
+    convention; used by writers running beside ``flight_db_node``."""
+    path = Path(path)
+    db = path if path.suffix == ".db" else path / DB_FILENAME
+    if not db.exists():
+        return None
+    table = images_table(camera)
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        if not _table_exists(con, table):
+            return None
+        suffix = "/" + image_name
+        row = con.execute(
+            f"SELECT rowid FROM {table} WHERE save_loc = ? OR substr(save_loc, -?) = ?",
+            (image_name, len(suffix), suffix),
+        ).fetchone()
+        if row is None:
+            return None
+        return con.execute(f"SELECT COUNT(*) FROM {table} WHERE rowid < ?", (row[0],)).fetchone()[0]
+    finally:
+        con.close()
+
+
 # --------------------------------------------------------------------------
 # Writing (used by flight_db_node and scripts/migrate_v1_db.py)
 

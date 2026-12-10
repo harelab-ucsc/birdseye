@@ -127,20 +127,23 @@ def undistort_pixels(K, D, pixels):
     return xy * np.diag(K)[:2] + K[:2, 2]
 
 
-def project(K, T_cam_world, points, D=None):
-    """World points (N,3) -> pixels (N,2) and an in-front-of-camera mask (N,).
+def cam_to_pixels(K, points_cam, D=None):
+    """Camera-frame points (N,3) -> pixels (N,2) and an in-front mask (N,).
 
     Pass ``D`` only for images that are not rectified. Points behind the camera
     still get pixel values; use the mask to discard them.
     """
-    pc = world_to_cam_points(T_cam_world, points)
-    in_front = pc[:, 2] > 0
+    in_front = points_cam[:, 2] > 0
     with np.errstate(divide="ignore", invalid="ignore"):
-        xy = pc[:, :2] / pc[:, 2:3]
+        xy = points_cam[:, :2] / points_cam[:, 2:3]
     if D is not None:
         xy = distort(xy, D)
-    pixels = xy @ K[:2, :2].T + K[:2, 2]
-    return pixels, in_front
+    return xy @ K[:2, :2].T + K[:2, 2], in_front
+
+
+def project(K, T_cam_world, points, D=None):
+    """World points (N,3) -> pixels (N,2) and an in-front-of-camera mask (N,)."""
+    return cam_to_pixels(K, world_to_cam_points(T_cam_world, points), D)
 
 
 def radar_altitude(T_ins_ned, radalt):

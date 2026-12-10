@@ -13,6 +13,7 @@ from birdseye.labels import (
     labelled_frames,
     labels_from_flight,
     read_labels,
+    resolve_frames,
     target_clicks,
     write_labels,
 )
@@ -122,3 +123,18 @@ def test_labels_from_db_script(tmp_path, down_flight):
     assert np.array_equal(written.xy, expected.xy) and written.image_path == expected.image_path
     assert not (tmp_path / "labels_rgb_1.txt").exists()
     assert not (tmp_path / "projection_check.json").exists()
+
+
+def test_unknown_frame_indices_are_resolved_by_image_name(tmp_path, down_flight):
+    labels = labels_from_clicks(down_flight, "rgb_1")
+    write_labels(tmp_path / "a.txt", replace(labels, frame_idx=np.full(len(labels), -1)))
+    write_labels(tmp_path / "a.txt", replace(labels, frame_idx=np.full(len(labels), -1)), append=True)
+    unresolved = read_labels(tmp_path / "a.txt")
+    assert len(unresolved) == 2 * len(labels)
+    with pytest.raises(ValueError, match="resolve_frames"):
+        check_labels(down_flight, "rgb_1", unresolved)
+    resolved = resolve_frames(down_flight, "rgb_1", unresolved)
+    assert np.array_equal(resolved.frame_idx[: len(labels)], labels.frame_idx)
+    assert check_labels(down_flight, "rgb_1", resolved) < 1e-6
+    with pytest.raises(ValueError, match="not in the flight"):
+        resolve_frames(down_flight, "rgb_1", replace(labels, image_path=["/x/other.png"] * len(labels)))

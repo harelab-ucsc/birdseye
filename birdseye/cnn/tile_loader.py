@@ -10,6 +10,29 @@ import tensorflow as tf
 
 from sklearn.utils.class_weight import compute_class_weight
 from collections import defaultdict
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Augmentation:
+    """Which random augmentations ``TileLoader.augment`` applies.
+
+    Each enabled transform fires with its own probability (0.5; elastic 0.3,
+    heatmap labels only), as before. ``noise_std`` is in 0-255 intensity units.
+    The study protocol uses the defaults, i.e. noise off.
+    """
+
+    brightness: bool = True
+    contrast: bool = True
+    hue_saturation: bool = True
+    flips: bool = True  # left-right and up-down, independently
+    elastic: bool = True
+    noise: bool = False
+    noise_std: float = 8.0
+
+    @classmethod
+    def none(cls):
+        return cls(brightness=False, contrast=False, hue_saturation=False, flips=False, elastic=False, noise=False)
 
 
 # -- Elastic transformation helper --
@@ -46,6 +69,7 @@ class TileLoader:
         include_negatives=True,
         balance_ratio=1.0,
         negative_mode="random",
+        augmentation=Augmentation(),
         # semisupervized=False
         ):
 
@@ -56,6 +80,7 @@ class TileLoader:
         self.include_negatives = include_negatives
         self.balance_ratio = balance_ratio  # ratio of negatives to retain
         self.negative_mode = negative_mode  # options: 'random', 'once_per_image', 'none'
+        self.augmentation = augmentation
         # self.semisupervised = semisupervised
 
 
@@ -230,13 +255,15 @@ class TileLoader:
         return dataset
 
 
-    def add_noise(self, image):
-        noise = tf.random.normal(shape=tf.shape(image), mean=0.0, stddev=8.0, dtype=tf.float32)
-        image = image + noise
-        return tf.clip_by_value(image, 0.0, 255.0)
-
-
     def augment(self, image, label):
+        """Random augmentation of one tile, as selected by ``self.augmentation``.
+
+        The image is worked on in [0, 1] floats (``convert_image_dtype``) and
+        converted back to uint8 0-255 at the end. (Before: noise of std 8 was
+        added to [0, 1] values and the result cast with ``tf.cast``, which
+        turned every augmented tile black or into pure noise.)
+        """
+        a = self.augmentation
         image = tf.image.convert_image_dtype(image, tf.float32)
 
         # --- Random transform selection mask ---
@@ -244,50 +271,49 @@ class TileLoader:
         n = tf.random.uniform([], minval=-1.0, maxval=1.0)
 
         # --- Color transforms ---
-        if m[0] < 0.5:
-            image = tf.image.adjust_brightness(image, n * m[0] / 2)
-        if m[1] < 0.5:
-            image = tf.image.adjust_contrast(image, 1 + n * m[1])
-        if m[2] < 0.5:
-            image = tf.image.random_hue(image, 0.02)
-            image = tf.image.random_saturation(image, 0.95, 1.05)
+        if a.brightness:
+            if m[0] < 0.5:
+                image = tf.image.adjust_brightness(image, n * m[0] / 2)
+        if a.contrast:
+            if m[1] < 0.5:
+                image = tf.image.adjust_contrast(image, 1 + n * m[1])
+        if a.hue_saturation:
+            if m[2] < 0.5:
+                image = tf.image.random_hue(image, 0.02)
+                image = tf.image.random_saturation(image, 0.95, 1.05)
 
         # --- Geometric transforms ---
-        if m[3] < 0.5:
-            image = tf.image.flip_left_right(image)
-            if self.use_heatmaps:
-                label = tf.image.flip_left_right(label)
-
-        if m[4] < 0.5:
-            image = tf.image.flip_up_down(image)
-            if self.use_heatmaps:
-                label = tf.image.flip_up_down(label)
+        if a.flips:
+            if m[3] < 0.5:
+                image = tf.image.flip_left_right(image)
+                if self.use_heatmaps:
+                    label = tf.image.flip_left_right(label)
+            if m[4] < 0.5:
+                image = tf.image.flip_up_down(image)
+                if self.use_heatmaps:
+                    label = tf.image.flip_up_down(label)
 
         # --- Elastic deformation (only apply when heatmaps used) ---
         def apply_elastic(image_np, label_np):
             return elastic_transform(image_np), elastic_transform(label_np)
 
-        if self.use_heatmaps and m[5] < 0.3:
-            image, label = tf.numpy_function(
-                func=apply_elastic,
-                inp=[image, label],
-                Tout=[tf.float32, tf.float32]
-            )
-            image.set_shape([self.tile_height, self.tile_width, 3])
-            label.set_shape([self.tile_height, self.tile_width, 2])
-
-        # # --- Rotation (0, 90, 180, 270) ---
-        # k = tf.random.uniform([], minval=0, maxval=4, dtype=tf.int32)
-        # image = tf.image.rot90(image, k)
-        # if self.use_heatmaps:
-        #     label = tf.image.rot90(label, k)
+        if a.elastic and self.use_heatmaps:
+            if m[5] < 0.3:
+                image, label = tf.numpy_function(
+                    func=apply_elastic,
+                    inp=[image, label],
+                    Tout=[tf.float32, tf.float32]
+                )
+                image.set_shape([self.tile_height, self.tile_width, 3])
+                label.set_shape([self.tile_height, self.tile_width, 2])
 
         # --- Additive Gaussian noise ---
-        if m[6] < 0.5:
-            image = self.add_noise(image)
+        if a.noise:
+            if m[6] < 0.5:
+                image = image + tf.random.normal(tf.shape(image), stddev=a.noise_std / 255.0)
 
         # --- Postprocess ---
-        image = tf.cast(image, tf.uint8)  # ✅ safe and shape-preserving
+        image = tf.image.convert_image_dtype(tf.clip_by_value(image, 0.0, 1.0), tf.uint8)
         if self.use_heatmaps:
             heatmap = label[..., 0:1]
             weightmap = label[..., 1:2]

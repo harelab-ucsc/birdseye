@@ -133,3 +133,11 @@ def test_conflicting_writes_raise(tmp_path):
 def test_camera_names_must_be_plain_identifiers():
     with pytest.raises(ValueError):
         flightdb.images_table("rgb_1; DROP TABLE clicks_flight_data")
+
+
+def test_frame_index_finds_images_by_file_name(tmp_path):
+    write_flight(tmp_path / flightdb.DB_FILENAME, n_frames=4)
+    assert flightdb.frame_index(tmp_path, "rgb_2", "rgb_2_1800000000.000000002.png") == 2
+    assert flightdb.frame_index(tmp_path, "rgb_2", "000000002.png") is None  # a suffix, not a file name
+    assert flightdb.frame_index(tmp_path, "rgb_9", "rgb_2_1800000000.000000002.png") is None
+    assert flightdb.frame_index(tmp_path / "nowhere", "rgb_2", "x.png") is None

@@ -6,6 +6,8 @@ import numpy as np
 from dataclasses import dataclass
 from matplotlib.path import Path
 
+from birdseye.geometry import conventions
+
 
 @dataclass
 class Ray:
@@ -163,16 +165,10 @@ class PinholeCameraModel:
     # Forward projection (3D -> 2D)
     def world_to_image(self, world_points, T_world_cam):
         """T_world_cam maps world coordinates to camera coordinates, i.e. the
-        inverse of the camera pose T_cam_world used by image_to_rays."""
+        inverse of the camera pose T_cam_world used by image_to_rays.
+        Pixels as ``conventions.cam_to_pixels`` (no distortion)."""
         world_points = np.asarray(world_points, dtype=np.float64)
         if world_points.shape[0] == 0:
             return np.zeros((0, 2)), np.zeros((0,), dtype=bool)
-
-        if world_points.shape[1] == 3:
-            world_points = np.hstack([world_points, np.ones((len(world_points), 1))])
-        cam = T_world_cam @ world_points.T
-        cam = cam[:3, :]
-        proj = self.K @ cam
-        proj /= proj[2:3]
-        in_front = cam[2, :] > 0
-        return proj[:2].T, in_front
+        cam = world_points[:, :3] @ T_world_cam[:3, :3].T + T_world_cam[:3, 3]
+        return conventions.cam_to_pixels(self.K, cam)
