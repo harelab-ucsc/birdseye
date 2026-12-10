@@ -17,6 +17,11 @@ List-valued parameters are stored as JSON text, which round-trips floats
 exactly. The frame index ``i`` of a camera is the row's position in that
 camera's images table ordered by rowid (insertion order); label files use it.
 
+Images live next to the database. ``save_loc`` keeps the path they were
+written to at capture time; ``CameraFrames.image_path`` is the database's
+directory joined with that file name, so a copied or synced flight directory
+stays usable.
+
 Writers do not commit; the caller decides the transaction boundary.
 
 See ``birdseye.geometry.conventions`` for the frame definitions.
@@ -25,6 +30,7 @@ See ``birdseye.geometry.conventions`` for the frame definitions.
 import json
 import re
 import sqlite3
+import subprocess
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -160,7 +166,7 @@ def load_flight(path):
     try:
         meta = _read_meta(con, db)
         cameras = _read_cameras(con, meta)
-        frames = {name: _read_frames(con, name) for name in cameras}
+        frames = {name: _read_frames(con, name, db.parent) for name in cameras}
         clicks, tags = _read_clicks(con)
     finally:
         con.close()
@@ -202,7 +208,7 @@ def _read_cameras(con, meta):
     return cameras
 
 
-def _read_frames(con, camera):
+def _read_frames(con, camera, directory):
     rows = con.execute(
         f"SELECT x, y, z, q, u, a, t, rtk_status, ins_status, radalt, save_loc, "
         f"cam_time1, cam_time2, ins_time1, ins_time2 "
@@ -220,7 +226,7 @@ def _read_frames(con, camera):
         rtk_status=np.array(cols[7]),
         ins_status=np.array(cols[8]),
         radalt=np.array(cols[9], dtype=np.float64),
-        image_path=list(cols[10]),
+        image_path=[str(directory / Path(s).name) for s in cols[10]],
         times=np.array(cols[11:15], dtype=np.float64).T,
     )
 
@@ -242,6 +248,19 @@ def _table_exists(con, table):
 
 # --------------------------------------------------------------------------
 # Writing (used by flight_db_node and scripts/migrate_v1_db.py)
+
+
+def source_version():
+    """``git describe`` of this source tree, or "unknown" for an installed copy.
+    Writers record it in the ``writer`` meta value."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(Path(__file__).resolve().parent), "describe", "--always", "--dirty"],
+            capture_output=True, text=True, timeout=5, check=True,
+        )
+        return out.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
 
 
 def open_for_writing(path, utm_zone, utm_letter, source, writer):

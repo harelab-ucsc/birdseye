@@ -35,7 +35,6 @@ adds the subscription, so the mapping is testable without ROS.
 
 import csv
 import os
-import subprocess
 import time
 
 import numpy as np
@@ -109,18 +108,6 @@ def same_camera(a, b):
     )
 
 
-def source_version():
-    """``git describe`` of this source tree, or "unknown" for an installed copy."""
-    try:
-        out = subprocess.run(
-            ["git", "-C", os.path.dirname(os.path.abspath(__file__)), "describe", "--always", "--dirty"],
-            capture_output=True, text=True, timeout=5, check=True,
-        )
-        return out.stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return "unknown"
-
-
 class CaptureWriter:
     """Writes CaptureComplete messages into ``<save_dir>/flight_data.db``.
 
@@ -146,7 +133,7 @@ class CaptureWriter:
             utm_zone=zone[0],
             utm_letter=zone[1],
             source="capture_complete",
-            writer=f"flight_db_node {source_version()}",
+            writer=f"flight_db_node {flightdb.source_version()}",
         )
         flightdb.add_clicks(self.con, self.click_rows)
 

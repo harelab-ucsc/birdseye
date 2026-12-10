@@ -71,7 +71,7 @@ def test_round_trip_preserves_every_value(tmp_path):
             expected = frame(i, name)
             assert np.array_equal(frames.enh[i], [expected["east"], expected["north"], expected["height"]])
             assert np.array_equal(frames.quat_xyzw[i], expected["quat_xyzw"])
-            assert frames.image_path[i] == expected["save_loc"]
+            assert frames.image_path[i] == str(tmp_path / expected["save_loc"].split("/")[-1])
             assert frames.radalt[i] == expected["radalt"]
     assert np.array_equal(flight.clicks, [[E + 1.0, N + 2.0, 100.25], [E - 3.0, N + 0.5, 100.10]])
     assert np.array_equal(flight.click_tags, [1, 3])
