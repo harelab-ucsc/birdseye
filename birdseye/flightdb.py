@@ -25,7 +25,7 @@ See ``birdseye.geometry.conventions`` for the frame definitions.
 import json
 import re
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -108,6 +108,10 @@ class Flight:
         T_ins_world = conventions.ins_to_world(self.ins_to_ned(camera, i))
         return conventions.cam_to_world(T_ins_world, self.cameras[camera].T_cam_ins)
 
+    def radar_altitude(self, camera, i):
+        """Tilt-corrected radar altitude (m) of frame ``i`` of ``camera``."""
+        return conventions.radar_altitude(self.ins_to_ned(camera, i), self.frames[camera].radalt[i])
+
     def ground_z(self, camera, i):
         """Radar flat-ground height under frame ``i`` of ``camera``."""
         return conventions.ground_z(
@@ -115,6 +119,16 @@ class Flight:
             self.ins_to_ned(camera, i),
             self.frames[camera].radalt[i],
         )
+
+    def with_rectified_pixels(self):
+        """This flight with every camera marked rectified.
+
+        Use it for pixels in v1's rectified frame: v1 remapped each raw image
+        in memory and labelled the result, so v1 label files of unrectified
+        2025 images are in rectified coordinates.
+        """
+        cameras = {name: replace(cam, rectified=True) for name, cam in self.cameras.items()}
+        return replace(self, cameras=cameras)
 
     def project(self, camera, i, points):
         """World points (N,3) -> pixels of the stored image of frame ``i`` and

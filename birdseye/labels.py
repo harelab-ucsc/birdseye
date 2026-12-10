@@ -1,4 +1,5 @@
-"""Label and detection files, and the label self-check.
+"""Label and detection files, label generation from clicks, and the label
+self-check.
 
 One line per point, as written by v1 ``annotate``
 (v1.0.0:birdseye/birdseye.py:698-724)::
@@ -16,6 +17,12 @@ from dataclasses import dataclass
 
 import numpy as np
 from scipy.spatial import cKDTree
+
+from birdseye.evaluation.geospatial import V1_BUFFER_PX, in_view
+
+# v1 labelled only above this tilt-corrected radar altitude (m).
+V1_MIN_ALTITUDE = 3.0
+RTK_FIX = 3
 
 
 @dataclass(frozen=True)
@@ -54,6 +61,51 @@ def write_labels(path, labels):
     with open(path, "w") as f:
         for idx, img, (x, y), value in zip(labels.frame_idx, labels.image_path, labels.xy, labels.value):
             f.write(f"{int(idx)} {img} {float(x)!r},{float(y)!r},{float(value)!r}\n")
+
+
+def labelled_frames(flight, camera, min_altitude=V1_MIN_ALTITUDE, require_rtk_fix=True):
+    """Frame indices that get labels, by v1's rules: RTK fix and
+    tilt-corrected radar altitude above ``min_altitude``
+    (v1 ``autoProcess`` :1190, ``annotator`` :660)."""
+    frames = flight.frames[camera]
+    return [
+        i
+        for i in range(len(frames))
+        if (not require_rtk_fix or frames.rtk_status[i] == RTK_FIX)
+        and flight.radar_altitude(camera, i) > min_altitude
+    ]
+
+
+def target_clicks(flight, tags=None):
+    """Indices of the clicks to label: all of them (as v1), or those whose
+    tag is in ``tags``. Tags have no fixed meaning; each campaign defines its
+    own."""
+    if tags is None:
+        return np.arange(len(flight.clicks))
+    return np.flatnonzero(np.isin(flight.click_tags, list(tags)))
+
+
+def clicks_on_ground(flight, camera, i, click_idx):
+    """Clicks (E, N) placed on frame ``i``'s radar ground plane, as v1
+    ``frameProcessSetup`` did (:782); the surveyed heights are not used."""
+    clicks = flight.clicks[click_idx].copy()
+    clicks[:, 2] = flight.ground_z(camera, i)
+    return clicks
+
+
+def labels_from_flight(flight, camera, frames, click_idx, buffer_px=V1_BUFFER_PX):
+    """Labels for ``camera``: in each frame of ``frames``, the clicks of
+    ``click_idx`` that are ``in_view`` on the radar ground plane, with value
+    1.0, in frame order and then click order (as v1 ``autoProcess``)."""
+    idx, paths, xy = [], [], [np.empty((0, 2))]
+    for i in frames:
+        pixels, visible = in_view(flight, camera, i, clicks_on_ground(flight, camera, i, click_idx), buffer_px)
+        n = int(visible.sum())
+        idx += [i] * n
+        paths += [flight.frames[camera].image_path[i]] * n
+        xy.append(pixels[visible])
+    xy = np.vstack(xy)
+    return Labels(np.array(idx, dtype=np.int64), paths, xy, np.ones(len(xy)))
 
 
 def click_distances(flight, camera, labels):

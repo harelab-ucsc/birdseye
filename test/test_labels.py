@@ -1,21 +1,27 @@
+import importlib.util
+from dataclasses import replace
+from pathlib import Path
+
 import numpy as np
 import pytest
 
-from birdseye.evaluation import geospatial as gs
-from birdseye.labels import Labels, check_labels, click_distances, read_labels, write_labels
+from birdseye import flightdb
+from birdseye.labels import (
+    Labels,
+    check_labels,
+    click_distances,
+    labelled_frames,
+    labels_from_flight,
+    read_labels,
+    target_clicks,
+    write_labels,
+)
+from conftest import write_flight_db
 
 
 def labels_from_clicks(flight, camera):
-    """Project the clicks into every frame and keep those in view (what
-    labels_from_db will do)."""
-    idx, paths, xy = [], [], []
-    for i in range(len(flight.frames[camera])):
-        pixels, mask = gs.in_view(flight, camera, i, flight.clicks, gs.V1_BUFFER_PX)
-        idx += [i] * int(mask.sum())
-        paths += [flight.frames[camera].image_path[i]] * int(mask.sum())
-        xy.append(pixels[mask])
-    xy = np.vstack(xy)
-    return Labels(np.array(idx), paths, xy, np.ones(len(xy)))
+    """Every frame, every click, v1 buffer."""
+    return labels_from_flight(flight, camera, range(len(flight.frames[camera])), target_clicks(flight))
 
 
 def test_write_read_round_trip_is_exact(tmp_path):
@@ -68,3 +74,51 @@ def test_label_for_another_image_is_refused(down_flight):
     paths[0] = "/data/flight/some_other_image.png"
     with pytest.raises(ValueError, match="some_other_image"):
         click_distances(down_flight, "rgb_1", Labels(labels.frame_idx, paths, labels.xy, labels.value))
+
+
+def test_v1_frame_rules(down_flight):
+    f = down_flight.frames["rgb_1"]
+    rtk = f.rtk_status.copy()
+    rtk[1] = 2  # RTK float
+    radalt = f.radalt.copy()
+    radalt[2] = 2.9  # below v1's 3.0 m (tilt correction only lowers it)
+    flight = replace(down_flight, frames={**down_flight.frames, "rgb_1": replace(f, rtk_status=rtk, radalt=radalt)})
+    assert labelled_frames(flight, "rgb_1") == [0, 3]
+    assert labelled_frames(flight, "rgb_1", require_rtk_fix=False) == [0, 1, 3]
+    assert labelled_frames(flight, "rgb_1", min_altitude=2.0) == [0, 2, 3]
+
+
+def test_clicks_are_placed_on_the_radar_ground_plane(down_flight):
+    """As in v1, the surveyed click heights are ignored."""
+    raised = replace(down_flight, clicks=down_flight.clicks + [0.0, 0.0, 5.0])
+    a, b = labels_from_clicks(down_flight, "rgb_1"), labels_from_clicks(raised, "rgb_1")
+    assert np.array_equal(a.xy, b.xy) and np.array_equal(a.frame_idx, b.frame_idx)
+
+
+def test_tag_selection(down_flight):
+    tags = np.arange(len(down_flight.clicks)) % 3
+    flight = replace(down_flight, click_tags=tags)
+    assert np.array_equal(target_clicks(flight), np.arange(len(tags)))
+    assert np.array_equal(target_clicks(flight, [0, 2]), np.flatnonzero(tags != 1))
+
+
+def test_rectified_pixels_are_a_different_frame(down_flight):
+    rectified = down_flight.with_rectified_pixels()
+    labels = labels_from_clicks(rectified, "wide_1")
+    assert check_labels(rectified, "wide_1", labels) < 1e-6
+    assert check_labels(down_flight, "wide_1", labels) > 0.01  # read as distorted pixels: wrong
+
+
+def test_labels_from_db_script(tmp_path, down_flight):
+    write_flight_db(down_flight, tmp_path)
+    path = Path(__file__).resolve().parents[1] / "scripts" / "labels_from_db.py"
+    spec = importlib.util.spec_from_file_location("labels_from_db", path)
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+
+    assert script.main([str(tmp_path), "--camera", "wide_1"]) == 0
+    written = read_labels(tmp_path / "labels_wide_1.txt")
+    expected = labels_from_clicks(flightdb.load_flight(tmp_path), "wide_1")
+    assert np.array_equal(written.xy, expected.xy) and written.image_path == expected.image_path
+    assert not (tmp_path / "labels_rgb_1.txt").exists()
+    assert not (tmp_path / "projection_check.json").exists()

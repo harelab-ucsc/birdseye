@@ -143,14 +143,20 @@ def project(K, T_cam_world, points, D=None):
     return pixels, in_front
 
 
-def ground_z(T_cam_world, T_ins_ned, radalt):
-    """Height of the flat ground plane under the camera, from the radar.
+def radar_altitude(T_ins_ned, radalt):
+    """Tilt-corrected radar altitude (m above the flat ground).
 
-    The radar points along the INS body z axis, so its range is tilt-corrected
-    by the cosine between body z and down, which is ``T_ins_ned[2, 2]``.
-    (v1 used cos(roll)*cos(pitch); the two are identical.)
+    The radar points along the INS body z axis, so its slant range is
+    corrected by the cosine between body z and down, which is
+    ``T_ins_ned[2, 2]``. (v1 ``correct_altitude`` used cos(roll)*cos(pitch);
+    the two are identical.)
     """
-    return T_cam_world[2, 3] - abs(radalt * T_ins_ned[2, 2])
+    return abs(radalt * T_ins_ned[2, 2])
+
+
+def ground_z(T_cam_world, T_ins_ned, radalt):
+    """Height of the flat ground plane under the camera, from the radar."""
+    return T_cam_world[2, 3] - radar_altitude(T_ins_ned, radalt)
 
 
 def backproject_to_plane(K, T_cam_world, pixels, plane_z, D=None):

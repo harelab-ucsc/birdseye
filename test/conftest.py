@@ -58,3 +58,20 @@ def down_flight():
     grid = np.arange(-9.0, 10.0, 3.0)
     clicks = np.array([[E + dx, N + dy, GROUND] for dx in grid for dy in grid])
     return flightdb.Flight(Path("/data/flight"), {}, cameras, frames, clicks, np.ones(len(clicks), int))
+
+
+def write_flight_db(flight, directory):
+    """Store an in-memory Flight as a convention-2 flight_data.db in ``directory``."""
+    con = flightdb.open_for_writing(directory / flightdb.DB_FILENAME, 10, "S", "capture_complete", "test")
+    for cam in flight.cameras.values():
+        flightdb.add_camera(con, cam)
+    flightdb.add_clicks(con, [(e, n, 10, "S", h, h, int(t)) for (e, n, h), t in zip(flight.clicks, flight.click_tags)])
+    for name, f in flight.frames.items():
+        for i in range(len(f)):
+            flightdb.add_frame(
+                con, name, east=f.enh[i, 0], north=f.enh[i, 1], height=f.enh[i, 2], quat_xyzw=f.quat_xyzw[i],
+                rtk_status=int(f.rtk_status[i]), ins_status=int(f.ins_status[i]), radalt=f.radalt[i],
+                save_loc=f.image_path[i], cam_time1=0.0, cam_time2=0.0, ins_time1=0.0, ins_time2=0.0,
+            )
+    con.commit()
+    con.close()
