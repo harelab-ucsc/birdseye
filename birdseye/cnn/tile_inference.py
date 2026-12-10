@@ -6,8 +6,12 @@ import matplotlib.pyplot as plt
 import tensorflow as tf
 import numpy as np
 
-from tile_loader import TileLoader
-from generator import generator
+try:  # run as a script from birdseye/cnn
+    from tile_loader import TileLoader
+    from generator import generator
+except ImportError:  # imported as birdseye.cnn.tile_inference
+    from birdseye.cnn.tile_loader import TileLoader
+    from birdseye.cnn.generator import generator
 
 class TileInference:
     def __init__(self, model_weights, tile_size=(224, 224), edge_buffer=81, use_heatmaps=False):
@@ -72,7 +76,7 @@ class TileInference:
                 plt.show()
 
 
-def predict_frame_heatmap(frame, model, tile_size=(224, 224), tile_overlap=(30,40)):
+def predict_frame_heatmap(frame, model, tile_size=(224, 224), tile_overlap=(30,40), verbose="auto"):
     h, w = frame.shape[:2]
     th, tw = tile_size
     stride_y = th - tile_overlap[0]
@@ -95,7 +99,7 @@ def predict_frame_heatmap(frame, model, tile_size=(224, 224), tile_overlap=(30,4
     tiles_tf = tf.convert_to_tensor(tiles)
 
     # Step 2: Run prediction in batches
-    preds = model.predict(tiles_tf, batch_size=32)
+    preds = model.predict(tiles_tf, batch_size=32, verbose=verbose)
 
     # Step 3: Reassemble into heatmap
     for i, (y, x) in enumerate(positions):
@@ -114,7 +118,20 @@ def predict_frame_heatmap(frame, model, tile_size=(224, 224), tile_overlap=(30,4
     return heatmap_full
 
 
-def postprocess_heatmap(heatmap, blur=True, thresh=0.5, min_area=10):
+def heatmap_detections(heatmap, thresh, blur=True, min_area=10, confidence=True):
+    """Blobs of a heatmap: centroid pixels and peak confidences.
+
+    The steps of ``postprocess_heatmap``: optional 5x5 Gaussian blur
+    (sigma 1), threshold (> ``thresh``), external contours with area >
+    ``min_area``, integer centroid from the contour moments. In addition, each
+    detection's confidence is the maximum of the (blurred) heatmap inside its
+    filled contour. That confidence is from birdseye_CNN_data/run_detector.py
+    (``detections_from_heatmap``, sha256 ea2f4ea6...), which produced the
+    published detections; ``postprocess_heatmap`` discards it.
+
+    Returns (detections [(cx, cy), ...], confidences [float, ...], binary),
+    in contour order; ``confidence=False`` skips the confidences (empty list).
+    """
     if blur:
         heatmap = cv2.GaussianBlur(heatmap, (5, 5), sigmaX=1)
 
@@ -122,6 +139,7 @@ def postprocess_heatmap(heatmap, blur=True, thresh=0.5, min_area=10):
     contours, _ = cv2.findContours((binary * 255).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
     detections = []
+    confidences = []
     for cnt in contours:
         if cv2.contourArea(cnt) > min_area:
             M = cv2.moments(cnt)
@@ -129,6 +147,15 @@ def postprocess_heatmap(heatmap, blur=True, thresh=0.5, min_area=10):
                 cx = int(M["m10"] / M["m00"])
                 cy = int(M["m01"] / M["m00"])
                 detections.append((cx, cy))
+                if confidence:
+                    mask = np.zeros(heatmap.shape, np.uint8)
+                    cv2.drawContours(mask, [cnt], -1, 1, -1)
+                    confidences.append(float(heatmap[mask == 1].max()))
+    return detections, confidences, binary
+
+
+def postprocess_heatmap(heatmap, blur=True, thresh=0.5, min_area=10):
+    detections, _, binary = heatmap_detections(heatmap, thresh, blur=blur, min_area=min_area, confidence=False)
     return detections, binary
 
 

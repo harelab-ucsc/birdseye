@@ -1,4 +1,6 @@
-"""Geospatial evaluation, ported from v1 ``birdseye.py``.
+"""Geospatial evaluation, ported from v1 ``birdseye.py`` and, where noted,
+from the birdseye_CNN_data scripts that produced the published held-out
+numbers (LLM-written; ported on the author's request, for review).
 
 Which points count as *in view* of a frame:
 
@@ -8,8 +10,11 @@ Which points count as *in view* of a frame:
 - ``camera_bound``: the same rectangle in the pixel coordinates of a camera's
   stored images; for rectified images its vertices are undistorted, as v1
   ``parseFlightDatabase`` did (:999-1004).
+- ``detector_bound``: the slightly different rectangle of the published
+  detections (run_detector.py).
 - ``in_quad``: v1 ``inQuadrilateralCheck`` (:429-444), vectorized.
-- ``in_view``: the one visibility test used everywhere (labels, metrics).
+- ``in_view``, ``clicks_on_ground``, ``clicks_in_view``: the visibility tests
+  used everywhere (labels, metrics).
 
 How detections on the ground score against the clicks (all horizontal, in m):
 
@@ -60,13 +65,23 @@ def camera_bound(camera, buffer_px):
     return quad
 
 
-def in_quad(quad, points):
+def detector_bound(width, height, buffer_px):
+    """The rectangle of the published detections and their in-view clicks:
+    [b, w - b] x [b, h - b], with no -1 and never undistorted
+    (birdseye_CNN_data/run_detector.py ``inner_bound``, sha256 ea2f4ea6...).
+    Same vertex order as ``bound``."""
+    b = float(buffer_px)
+    return np.array([[b, b], [width - b, b], [width - b, height - b], [b, height - b]])
+
+
+def in_quad(quad, points, truncate=True):
     """Mask (N,): points on the inner side of every edge of a convex polygon.
 
     For each edge k -> k+1 the cross product edge x (point - vertex k) must be
-    >= 0. As in v1, the cross product is truncated toward zero first
-    (``int(det(...))``), so points less than 1/|edge| px outside an edge count
-    as inside. NaN points are outside.
+    >= 0. With ``truncate`` (v1), the cross product is truncated toward zero
+    first (``int(det(...))``), so points less than 1/|edge| px outside an edge
+    count as inside. Without it this is run_detector's ``inside`` test (a point
+    on an edge is inside). NaN points are outside.
     """
     quad = np.asarray(quad, dtype=np.float64)
     points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
@@ -74,20 +89,51 @@ def in_quad(quad, points):
     rel = points[:, None, :] - quad[None, :, :]  # (N,n,2) point - vertex k
     cross = edges[:, 0] * rel[..., 1] - edges[:, 1] * rel[..., 0]
     with np.errstate(invalid="ignore"):
-        return np.all(np.trunc(cross) >= 0, axis=1)
+        return np.all((np.trunc(cross) if truncate else cross) >= 0, axis=1)
 
 
-def in_view(flight, camera, i, world_points, buffer_px):
+def in_view(flight, camera, i, world_points, buffer_px, bound="v1"):
     """Project world points into frame ``i`` of ``camera``.
 
     Returns pixels (N,2) of the stored image and a mask (N,): in front of the
-    camera and inside ``camera_bound(camera, buffer_px)``. (v1 had no
-    in-front test; for ground points under a down-looking camera it changes
-    nothing, but it stops points behind the camera from projecting into view.)
+    camera and inside the image shrunk by ``buffer_px``. (v1 had no in-front
+    test; for ground points under a down-looking camera it changes nothing, but
+    it stops points behind the camera from projecting into view.)
+
+    ``bound`` picks the rectangle: "v1" is ``camera_bound`` with v1's
+    truncated test (labels); "detector" is ``detector_bound`` with an exact
+    test (the published detections and their in-view clicks).
     """
     pixels, in_front = flight.project(camera, i, world_points)
-    quad = camera_bound(flight.cameras[camera], buffer_px)
-    return pixels, in_front & in_quad(quad, pixels)
+    cam = flight.cameras[camera]
+    if bound == "v1":
+        inside = in_quad(camera_bound(cam, buffer_px), pixels)
+    elif bound == "detector":
+        inside = in_quad(detector_bound(cam.width, cam.height, buffer_px), pixels, truncate=False)
+    else:
+        raise ValueError(f"bound must be 'v1' or 'detector', not {bound!r}")
+    return pixels, in_front & inside
+
+
+def clicks_on_ground(flight, camera, i, click_idx):
+    """Clicks (E, N) placed on frame ``i``'s radar ground plane, as v1
+    ``frameProcessSetup`` did (:782); the surveyed heights are not used."""
+    clicks = flight.clicks[click_idx].copy()
+    clicks[:, 2] = flight.ground_z(camera, i)
+    return clicks
+
+
+def clicks_in_view(flight, camera, frames, click_idx, buffer_px, bound="v1"):
+    """Mask over ``click_idx``: clicks ``in_view`` (on the radar ground plane)
+    in at least one frame of ``frames``. This is the recall denominator of the
+    published held-out test ("in view under Eq. 1"; birdseye_CNN_data
+    geo_metrics.py ``geotags_in_view``, with ``bound="detector"``)."""
+    seen = np.zeros(len(click_idx), dtype=bool)
+    for i in frames:
+        seen |= in_view(flight, camera, i, clicks_on_ground(flight, camera, i, click_idx), buffer_px, bound)[1]
+        if seen.all():
+            break
+    return seen
 
 
 def _horizontal(points):

@@ -4,7 +4,7 @@ The labels are only as good as the projection chain (INS pose, T_cam_ins,
 intrinsics, radar ground plane). Where an AprilTag lies on a surveyed point,
 the tag's detected center in the image measures that chain directly: the
 surveyed point is projected exactly as the labels are (onto the frame's radar
-ground plane, ``labels.clicks_on_ground``), and the residual is detected minus
+ground plane, ``geospatial.clicks_on_ground``), and the residual is detected minus
 projected. The detected center is also back-projected to give the horizontal
 error in meters. Which click tag marks AprilTag centers is up to the campaign.
 
@@ -14,8 +14,7 @@ Detector settings are v1's (v1.0.0:birdseye/birdseye.py:249-257).
 import cv2
 import numpy as np
 
-from birdseye.evaluation.geospatial import in_view
-from birdseye.labels import clicks_on_ground
+from birdseye.evaluation.geospatial import clicks_on_ground, in_view
 
 
 def v1_detector():

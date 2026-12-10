@@ -18,7 +18,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.spatial import cKDTree
 
-from birdseye.evaluation.geospatial import V1_BUFFER_PX, in_view
+from birdseye.evaluation.geospatial import V1_BUFFER_PX, clicks_on_ground, in_view
 
 # v1 labelled only above this tilt-corrected radar altitude (m).
 V1_MIN_ALTITUDE = 3.0
@@ -63,6 +63,17 @@ def write_labels(path, labels):
             f.write(f"{int(idx)} {img} {float(x)!r},{float(y)!r},{float(value)!r}\n")
 
 
+def write_detections(path, labels):
+    """Write detections (integer pixel centroids) to ``path`` (overwriting it),
+    in the published detection files' format ``fi img x,y,conf`` with six
+    decimals (birdseye_CNN_data/run_detector.py)."""
+    if not np.array_equal(labels.xy, np.round(labels.xy)):
+        raise ValueError("detection pixels must be integers")
+    with open(path, "w") as f:
+        for idx, img, (x, y), value in zip(labels.frame_idx, labels.image_path, labels.xy, labels.value):
+            f.write(f"{int(idx)} {img} {int(x)},{int(y)},{value:.6f}\n")
+
+
 def labelled_frames(flight, camera, min_altitude=V1_MIN_ALTITUDE, require_rtk_fix=True):
     """Frame indices that get labels, by v1's rules: RTK fix and
     tilt-corrected radar altitude above ``min_altitude``
@@ -85,14 +96,6 @@ def target_clicks(flight, tags=None):
     return np.flatnonzero(np.isin(flight.click_tags, list(tags)))
 
 
-def clicks_on_ground(flight, camera, i, click_idx):
-    """Clicks (E, N) placed on frame ``i``'s radar ground plane, as v1
-    ``frameProcessSetup`` did (:782); the surveyed heights are not used."""
-    clicks = flight.clicks[click_idx].copy()
-    clicks[:, 2] = flight.ground_z(camera, i)
-    return clicks
-
-
 def labels_from_flight(flight, camera, frames, click_idx, buffer_px=V1_BUFFER_PX):
     """Labels for ``camera``: in each frame of ``frames``, the clicks of
     ``click_idx`` that are ``in_view`` on the radar ground plane, with value
@@ -108,26 +111,35 @@ def labels_from_flight(flight, camera, frames, click_idx, buffer_px=V1_BUFFER_PX
     return Labels(np.array(idx, dtype=np.int64), paths, xy, np.ones(len(xy)))
 
 
-def click_distances(flight, camera, labels):
-    """Horizontal distance (m, (N,)) from each back-projected label to the
-    nearest click.
+def to_ground(flight, camera, labels, frames=None):
+    """World points (N,3): each row back-projected onto its frame's radar
+    ground plane (``Flight.backproject``).
 
-    Each label pixel is back-projected onto its frame's radar ground plane
-    (``Flight.backproject``). A label whose ray misses the plane gives NaN.
-    Raises ValueError if a label's image is not the image stored at its frame
-    index (compared by file name, since v1 label files carry old directories).
+    Rows whose frame is not in ``frames`` (if given), and rays that miss the
+    plane, are NaN. Raises ValueError if a row's image is not the image stored
+    at its frame index (compared by file name, since older files carry other
+    directories).
     """
-    if len(flight.clicks) == 0:
-        raise ValueError("the flight has no clicks")
-    frames = flight.frames[camera]
+    stored_paths = flight.frames[camera].image_path
+    keep = None if frames is None else set(frames)
     world = np.full((len(labels), 3), np.nan)
     for i in np.unique(labels.frame_idx):
         rows = np.flatnonzero(labels.frame_idx == i)
-        stored = os.path.basename(frames.image_path[i])
+        stored = os.path.basename(stored_paths[i])
         for r in rows:
             if os.path.basename(labels.image_path[r]) != stored:
-                raise ValueError(f"label for frame {i} names {labels.image_path[r]}, the database has {stored}")
-        world[rows] = flight.backproject(camera, i, labels.xy[rows])
+                raise ValueError(f"row for frame {i} names {labels.image_path[r]}, the database has {stored}")
+        if keep is None or i in keep:
+            world[rows] = flight.backproject(camera, i, labels.xy[rows])
+    return world
+
+
+def click_distances(flight, camera, labels):
+    """Horizontal distance (m, (N,)) from each back-projected label
+    (``to_ground``) to the nearest click; NaN where a ray misses."""
+    if len(flight.clicks) == 0:
+        raise ValueError("the flight has no clicks")
+    world = to_ground(flight, camera, labels)
     distance = np.full(len(labels), np.nan)
     hit = ~np.isnan(world[:, 0])
     distance[hit] = cKDTree(flight.clicks[:, :2]).query(world[hit, :2])[0]

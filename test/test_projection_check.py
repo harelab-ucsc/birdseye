@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from birdseye.evaluation.projection_check import apriltag_residuals, summarize, v1_detector
-from birdseye.labels import clicks_on_ground
+from birdseye.evaluation.geospatial import clicks_on_ground
 from conftest import E, N
 
 pytest.importorskip("pupil_apriltags")
