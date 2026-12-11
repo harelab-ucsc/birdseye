@@ -11,3 +11,4 @@ models/*
 holding/*
 logs/
 
+config/*
