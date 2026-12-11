@@ -14,7 +14,10 @@ Which points count as *in view* of a frame:
   detections (run_detector.py).
 - ``in_quad``: v1 ``inQuadrilateralCheck`` (:429-444), vectorized.
 - ``in_view``, ``clicks_on_ground``, ``clicks_in_view``: the visibility tests
-  used everywhere (labels, metrics).
+  used everywhere (labels, metrics). Their ``ground`` argument picks the
+  ground model: None is each frame's radar flat-ground plane (v1, and the
+  published numbers); a geometry backend (``MeshBackend``) places the clicks
+  on it and drops points hidden behind it, as ``annotator_node`` does.
 
 How detections on the ground score against the clicks (all horizontal, in m):
 
@@ -37,6 +40,12 @@ from birdseye.geometry import conventions
 
 # v1 self.scale * self.noise: the 2025 camera's projection sigma, in pixels.
 V1_BUFFER_PX = 81.5
+
+# With a ground backend: clicks move vertically onto it within this distance
+# (m), and points within this distance of the first hit count as seen
+# (annotator_node.clicks_read; ProjectionEngine.visible_world_points).
+SNAP_MAX_M = 20.0
+OCCLUSION_EPS_M = 0.25
 
 
 def bound(width, height, buffer_px):
@@ -92,13 +101,15 @@ def in_quad(quad, points, truncate=True):
         return np.all((np.trunc(cross) if truncate else cross) >= 0, axis=1)
 
 
-def in_view(flight, camera, i, world_points, buffer_px, bound="v1"):
+def in_view(flight, camera, i, world_points, buffer_px, bound="v1", ground=None):
     """Project world points into frame ``i`` of ``camera``.
 
     Returns pixels (N,2) of the stored image and a mask (N,): in front of the
     camera and inside the image shrunk by ``buffer_px``. (v1 had no in-front
     test; for ground points under a down-looking camera it changes nothing, but
-    it stops points behind the camera from projecting into view.)
+    it stops points behind the camera from projecting into view.) With a
+    ``ground`` backend the points must also be in line of sight of the camera
+    center (``OCCLUSION_EPS_M``).
 
     ``bound`` picks the rectangle: "v1" is ``camera_bound`` with v1's
     truncated test (labels); "detector" is ``detector_bound`` with an exact
@@ -112,25 +123,39 @@ def in_view(flight, camera, i, world_points, buffer_px, bound="v1"):
         inside = in_quad(detector_bound(cam.width, cam.height, buffer_px), pixels, truncate=False)
     else:
         raise ValueError(f"bound must be 'v1' or 'detector', not {bound!r}")
-    return pixels, in_front & inside
+    visible = in_front & inside
+    if ground is not None and visible.any():
+        center = flight.cam_to_world(camera, i)[:3, 3]
+        visible[visible] = ground.line_of_sight(center, np.asarray(world_points)[visible], OCCLUSION_EPS_M)
+    return pixels, visible
 
 
-def clicks_on_ground(flight, camera, i, click_idx):
-    """Clicks (E, N) placed on frame ``i``'s radar ground plane, as v1
-    ``frameProcessSetup`` did (:782); the surveyed heights are not used."""
-    clicks = flight.clicks[click_idx].copy()
+def clicks_on_ground(flight, camera, i, click_idx, ground=None):
+    """Clicks of ``click_idx`` placed on the ground of frame ``i``.
+
+    ``ground`` None: (E, N) on frame ``i``'s radar ground plane, as v1
+    ``frameProcessSetup`` did (:782); the surveyed heights are not used.
+    Otherwise the surveyed points moved vertically onto the backend within
+    ``SNAP_MAX_M`` (the same for every frame); NaN rows if there is no surface.
+    """
+    clicks = flight.clicks[click_idx]
+    if ground is not None:
+        return ground.snap_points_along_direction(clicks, direction=[0.0, 0.0, 1.0], max_distance=SNAP_MAX_M)
+    clicks = clicks.copy()
     clicks[:, 2] = flight.ground_z(camera, i)
     return clicks
 
 
-def clicks_in_view(flight, camera, frames, click_idx, buffer_px, bound="v1"):
-    """Mask over ``click_idx``: clicks ``in_view`` (on the radar ground plane)
-    in at least one frame of ``frames``. This is the recall denominator of the
-    published held-out test ("in view under Eq. 1"; birdseye_CNN_data
-    geo_metrics.py ``geotags_in_view``, with ``bound="detector"``)."""
+def clicks_in_view(flight, camera, frames, click_idx, buffer_px, bound="v1", ground=None):
+    """Mask over ``click_idx``: clicks ``in_view`` (on the ``ground``, see
+    ``clicks_on_ground``) in at least one frame of ``frames``. This is the
+    recall denominator of the published held-out test ("in view under Eq. 1";
+    birdseye_CNN_data geo_metrics.py ``geotags_in_view``, with
+    ``bound="detector"`` and the radar plane)."""
     seen = np.zeros(len(click_idx), dtype=bool)
     for i in frames:
-        seen |= in_view(flight, camera, i, clicks_on_ground(flight, camera, i, click_idx), buffer_px, bound)[1]
+        clicks = clicks_on_ground(flight, camera, i, click_idx, ground)
+        seen |= in_view(flight, camera, i, clicks, buffer_px, bound, ground)[1]
         if seen.all():
             break
     return seen

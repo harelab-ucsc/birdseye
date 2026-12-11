@@ -8,6 +8,8 @@
    one frame (geospatial.clicks_in_view).
 3. Detections of those frames are back-projected onto their frame's radar
    ground plane (labels.to_ground).
+   With --mesh, both use the mesh instead: clicks are moved vertically onto it
+   and must be in line of sight, and detections back-project onto it.
 4. geospatial.s2d (DBSCAN --eps / --min-samples, clicks join a cluster within
    --eps-predict): recall over the in-view clicks and GMCF; plus
    geospatial.geospatial_ap against the in-view clicks (--match-radius).
@@ -30,11 +32,11 @@ from birdseye.evaluation import geospatial
 
 
 def score(flight, camera, detections, frames, click_idx, buffer_px, bound, eps, min_samples, eps_predict,
-          match_radius):
+          match_radius, ground=None):
     """The scoring steps 2-4 above; returns a JSON-ready dict."""
-    in_view = geospatial.clicks_in_view(flight, camera, frames, click_idx, buffer_px, bound)
+    in_view = geospatial.clicks_in_view(flight, camera, frames, click_idx, buffer_px, bound, ground)
     clicks = flight.clicks[click_idx[in_view]]
-    world = labels.to_ground(flight, camera, detections, frames)
+    world = labels.to_ground(flight, camera, detections, frames, ground)
     kept = ~np.isnan(world[:, 0])
     result = geospatial.s2d(clicks, world[kept], eps, eps_predict, min_samples)
     ap = geospatial.geospatial_ap(world[kept], detections.value[kept], clicks, match_radius)
@@ -70,17 +72,23 @@ def main(argv=None):
     p.add_argument("--min-samples", type=int, default=10)
     p.add_argument("--eps-predict", type=float, default=0.35)
     p.add_argument("--match-radius", type=float, default=0.35, help="AP matching radius in m")
+    p.add_argument("--mesh", type=Path, help="ground mesh in world coordinates (default: radar ground plane)")
     p.add_argument("--json", type=Path, help="also write the result here")
     args = p.parse_args(argv)
 
     flight = flightdb.load_flight(args.flight)
     if args.rectified_pixels:
         flight = flight.with_rectified_pixels()
+    ground = None
+    if args.mesh:
+        from birdseye.camera.projection_models import MeshBackend  # Open3D: only with --mesh
+
+        ground = MeshBackend.from_file(args.mesh)
     frames = labels.labelled_frames(flight, args.camera, args.min_altitude, args.rtk_fix_only)
     result = score(
         flight, args.camera, labels.read_labels(args.detections), frames,
         labels.target_clicks(flight, args.tags), args.buffer_px, args.bound,
-        args.eps, args.min_samples, args.eps_predict, args.match_radius,
+        args.eps, args.min_samples, args.eps_predict, args.match_radius, ground,
     )
     result["settings"] = {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items()}
     print(json.dumps({k: v for k, v in result.items() if k != "settings"}, indent=1))

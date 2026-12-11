@@ -162,19 +162,26 @@ def ground_z(T_cam_world, T_ins_ned, radalt):
     return T_cam_world[2, 3] - radar_altitude(T_ins_ned, radalt)
 
 
-def backproject_to_plane(K, T_cam_world, pixels, plane_z, D=None):
-    """Pixels (N,2) -> world points (N,3) on the plane z = plane_z.
+def pixels_to_rays(K, pixels, D=None):
+    """Pixels (N,2) -> camera-frame rays (N,3) with z = 1.
 
     Pass ``D`` only for images that are not rectified; their pixels are
-    undistorted first. Rows whose ray does not reach the plane in front of the
-    camera are NaN.
+    undistorted first. Inverse of ``cam_to_pixels`` up to the ray's length.
     """
     pixels = np.asarray(pixels, dtype=np.float64).reshape(-1, 2)
     xy = (pixels - K[:2, 2]) / np.diag(K)[:2]
     if D is not None:
         xy = undistort(xy, D)
-    rays_cam = np.column_stack((xy, np.ones(len(xy))))
-    rays_world = rays_cam @ T_cam_world[:3, :3].T
+    return np.column_stack((xy, np.ones(len(xy))))
+
+
+def backproject_to_plane(K, T_cam_world, pixels, plane_z, D=None):
+    """Pixels (N,2) -> world points (N,3) on the plane z = plane_z.
+
+    Pass ``D`` only for images that are not rectified. Rows whose ray does not
+    reach the plane in front of the camera are NaN.
+    """
+    rays_world = pixels_to_rays(K, pixels, D) @ T_cam_world[:3, :3].T
     center = T_cam_world[:3, 3]
     with np.errstate(divide="ignore", invalid="ignore"):
         s = (plane_z - center[2]) / rays_world[:, 2]

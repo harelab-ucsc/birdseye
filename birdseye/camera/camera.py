@@ -65,20 +65,36 @@ class SensorConfigLoader:
 
 
 class PinholeCameraModel:
-    def __init__(self, K, D, T_cam_ins, res, name):
+    """Pinhole camera with plumb-bob distortion ``D``.
+
+    ``rectified`` says which pixels the model works in: True for images that
+    were undistorted before saving (stream_processor remaps rgb_1..rgb_4), so
+    ``D`` is ignored; False for distorted images, whose pixels are undistorted
+    before back-projection and distorted after projection. Same math as
+    ``flightdb.Flight`` (``birdseye.geometry.conventions``).
+    """
+
+    def __init__(self, K, D, T_cam_ins, res, name, rectified):
         self.K = K
         self.D = D
-        self.Kinv = np.linalg.inv(K)
         self.T_cam_ins = T_cam_ins
         width, height = res
         self.width = width
         self.height = height
         self.name = name
+        self.rectified = rectified
+
+    @property
+    def distortion(self):
+        """``D`` for distorted images, None for rectified ones."""
+        return None if self.rectified else self.D
 
     @classmethod
-    def from_config(cls, cam_cfg):
+    def from_config(cls, cam_cfg, rectified):
         """
-        Build camera from CameraConfig or dict-like YAML object.
+        Build camera from CameraConfig, flightdb.CameraModel or a dict-like
+        YAML object. The calibration does not say whether the saved images are
+        rectified, so the caller does.
         """
 
         # Support both dataclass + raw dict usage
@@ -108,14 +124,15 @@ class PinholeCameraModel:
             height = res["height"]
             name = cam_cfg.get("frame", "unknown")
 
-        return cls(K=K, D=D, T_cam_ins=T_cam_ins, res=(width, height), name=name)
+        return cls(K=K, D=D, T_cam_ins=T_cam_ins, res=(width, height), name=name, rectified=rectified)
 
     def image_shape(self):
         return (self.width, self.height)
 
     def pixel_rays(self, pixels):
         """
-        Convert image pixels to unit rays in the camera frame.
+        Convert image pixels to unit rays in the camera frame
+        (``conventions.pixels_to_rays``, undistorting unless rectified).
 
         Parameters
         ----------
@@ -125,21 +142,8 @@ class PinholeCameraModel:
         -------
         dirs_cam : (N,3)
         """
-        pixels = np.asarray(pixels, dtype=np.float64)
-
-        pix_h = np.column_stack((
-            pixels,
-            np.ones(len(pixels))
-        ))
-
-        dirs_cam = (self.Kinv @ pix_h.T).T
-        dirs_cam /= np.linalg.norm(
-            dirs_cam,
-            axis=1,
-            keepdims=True
-        ) + 1e-12
-
-        return dirs_cam
+        dirs_cam = conventions.pixels_to_rays(self.K, pixels, self.distortion)
+        return dirs_cam / np.linalg.norm(dirs_cam, axis=1, keepdims=True)
 
     def image_to_rays(self, pixels, T_cam_world):
         """
@@ -166,9 +170,9 @@ class PinholeCameraModel:
     def world_to_image(self, world_points, T_world_cam):
         """T_world_cam maps world coordinates to camera coordinates, i.e. the
         inverse of the camera pose T_cam_world used by image_to_rays.
-        Pixels as ``conventions.cam_to_pixels`` (no distortion)."""
+        Pixels as ``conventions.cam_to_pixels``, distorted unless rectified."""
         world_points = np.asarray(world_points, dtype=np.float64)
         if world_points.shape[0] == 0:
             return np.zeros((0, 2)), np.zeros((0,), dtype=bool)
         cam = world_points[:, :3] @ T_world_cam[:3, :3].T + T_world_cam[:3, 3]
-        return conventions.cam_to_pixels(self.K, cam)
+        return conventions.cam_to_pixels(self.K, cam, self.distortion)

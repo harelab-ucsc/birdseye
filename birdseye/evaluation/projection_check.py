@@ -1,12 +1,13 @@
 """Projection check against AprilTags laid on surveyed points.
 
 The labels are only as good as the projection chain (INS pose, T_cam_ins,
-intrinsics, radar ground plane). Where an AprilTag lies on a surveyed point,
+intrinsics, ground model). Where an AprilTag lies on a surveyed point,
 the tag's detected center in the image measures that chain directly: the
 surveyed point is projected exactly as the labels are (onto the frame's radar
-ground plane, ``geospatial.clicks_on_ground``), and the residual is detected minus
-projected. The detected center is also back-projected to give the horizontal
-error in meters. Which click tag marks AprilTag centers is up to the campaign.
+ground plane or a ``ground`` backend, ``geospatial.clicks_on_ground``), and the
+residual is detected minus projected. The detected center is also
+back-projected onto the same ground to give the horizontal error in meters.
+Which click tag marks AprilTag centers is up to the campaign.
 
 Detector settings are v1's (v1.0.0:birdseye/birdseye.py:249-257).
 """
@@ -33,7 +34,7 @@ def v1_detector():
     return lambda gray: np.array([r.center for r in detector.detect(gray)]).reshape(-1, 2)
 
 
-def apriltag_residuals(flight, camera, frames, tag, buffer_px, detect, match_px=50.0):
+def apriltag_residuals(flight, camera, frames, tag, buffer_px, detect, match_px=50.0, ground=None):
     """Match AprilTag detections to projected AprilTag clicks (click tag ``tag``).
 
     For each frame of ``frames`` with an AprilTag click in view (same
@@ -47,8 +48,8 @@ def apriltag_residuals(flight, camera, frames, tag, buffer_px, detect, match_px=
     if len(tag_idx) == 0:
         return matches
     for i in frames:
-        ground = clicks_on_ground(flight, camera, i, tag_idx)
-        projected, visible = in_view(flight, camera, i, ground, buffer_px)
+        ground_pts = clicks_on_ground(flight, camera, i, tag_idx, ground)
+        projected, visible = in_view(flight, camera, i, ground_pts, buffer_px, ground=ground)
         if not visible.any():
             continue
         gray = cv2.imread(flight.frames[camera].image_path[i], cv2.IMREAD_GRAYSCALE)
@@ -58,7 +59,7 @@ def apriltag_residuals(flight, camera, frames, tag, buffer_px, detect, match_px=
         if len(detected) == 0:
             continue
         candidates = np.flatnonzero(visible)
-        world = flight.backproject(camera, i, detected)
+        world = flight.backproject(camera, i, detected, ground)
         for d, center in enumerate(detected):
             dist = np.linalg.norm(projected[candidates] - center, axis=1)
             k = candidates[np.argmin(dist)]
@@ -71,7 +72,7 @@ def apriltag_residuals(flight, camera, frames, tag, buffer_px, detect, match_px=
                     "detected_px": [float(v) for v in center],
                     "projected_px": [float(v) for v in projected[k]],
                     "residual_px": [float(v) for v in center - projected[k]],
-                    "ground_error_m": float(np.linalg.norm(world[d, :2] - ground[k, :2])),
+                    "ground_error_m": float(np.linalg.norm(world[d, :2] - ground_pts[k, :2])),
                 }
             )
     return matches

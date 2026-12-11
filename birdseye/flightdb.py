@@ -143,15 +143,25 @@ class Flight:
         D = None if cam.rectified else cam.D
         return conventions.project(cam.K, self.cam_to_world(camera, i), points, D=D)
 
-    def backproject(self, camera, i, pixels):
+    def backproject(self, camera, i, pixels, ground=None):
         """Pixels of the stored image of frame ``i`` -> world points (N,3) on
-        the radar flat-ground plane (NaN where a ray misses it)."""
+        the ground (NaN where a ray misses it).
+
+        ``ground`` None is frame ``i``'s radar flat-ground plane (v1). Otherwise
+        it is a geometry backend (``birdseye.camera.projection_models``, e.g.
+        ``MeshBackend``) and each ray stops at its first hit.
+        """
         cam = self.cameras[camera]
         T_ins_ned = self.ins_to_ned(camera, i)
         T_cam_world = conventions.cam_to_world(conventions.ins_to_world(T_ins_ned), cam.T_cam_ins)
-        plane_z = conventions.ground_z(T_cam_world, T_ins_ned, self.frames[camera].radalt[i])
         D = None if cam.rectified else cam.D
-        return conventions.backproject_to_plane(cam.K, T_cam_world, pixels, plane_z, D=D)
+        if ground is None:
+            plane_z = conventions.ground_z(T_cam_world, T_ins_ned, self.frames[camera].radalt[i])
+            return conventions.backproject_to_plane(cam.K, T_cam_world, pixels, plane_z, D=D)
+        rays = conventions.pixels_to_rays(cam.K, pixels, D) @ T_cam_world[:3, :3].T
+        origins = np.repeat(T_cam_world[None, :3, 3], len(rays), axis=0)
+        t_hit = ground.raycast(origins, rays)["t_hit"]
+        return origins + np.where(np.isfinite(t_hit), t_hit, np.nan)[:, None] * rays
 
 
 # --------------------------------------------------------------------------

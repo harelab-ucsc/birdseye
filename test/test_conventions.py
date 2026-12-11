@@ -43,7 +43,7 @@ def test_level_down_looking_camera_sees_straight_down():
 def test_project_matches_pinhole_camera_model():
     _, T_cam_world = oblique_pose()
     pts = cv.backproject_to_plane(K, T_cam_world, [[10.0, 20.0], [640.0, 400.0], [1200.0, 780.0]], 100.0)
-    cam = PinholeCameraModel(K, np.zeros(5), T_CAM_INS, (1280, 800), "test")
+    cam = PinholeCameraModel(K, np.zeros(5), T_CAM_INS, (1280, 800), "test", rectified=True)
     expected, expected_front = cam.world_to_image(pts, np.linalg.inv(T_cam_world))
     pixels, in_front = cv.project(K, T_cam_world, pts)
     assert np.allclose(pixels, expected, atol=1e-9)

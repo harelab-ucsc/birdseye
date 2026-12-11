@@ -13,7 +13,7 @@ def make_camera():
     T_WC[:3, :3] = np.diag([1.0, -1.0, -1.0])
     T_WC[:3, 3] = np.array([0, 0, 10])
 
-    return PinholeCameraModel(K, D, T_cam_ins, (640, 480), "test"), T_WC
+    return PinholeCameraModel(K, D, T_cam_ins, (640, 480), "test", rectified=True), T_WC
 
 
 def make_oblique_utm_camera(ground_z=100.0):

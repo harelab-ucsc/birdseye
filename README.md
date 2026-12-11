@@ -15,7 +15,7 @@ Geometry and data:
 - `birdseye/geometry/conventions.py` — the frame convention, in one place (numpy/scipy only): INS pose, camera pose, projection with optional plumb-bob distortion, radar ground plane, back-projection.
 - `birdseye/flightdb.py` — reads and writes `flight_data.db` (convention 2): cameras, per-frame INS poses, clicks, metadata.
 - `birdseye/labels.py` — label and detection files, labels from clicks by v1's rules, and the self-check that every label back-projects onto its click.
-- `birdseye/evaluation/geospatial.py` — visibility (frame bounds, in-view tests) and the geospatial metrics: DBSCAN clustering of detections, recall, GMCF, AP.
+- `birdseye/evaluation/geospatial.py` — visibility (frame bounds, in-view tests) and the geospatial metrics: DBSCAN clustering of detections, recall, GMCF, AP. The ground model is the per-frame radar plane by default (v1, the published numbers), or any `GeometryBackend` such as a `MeshBackend` (clicks snapped onto it, occlusion), as in `annotator_node`.
 - `birdseye/evaluation/projection_check.py` — projection residuals against AprilTags laid on surveyed points.
 - `birdseye/geometry/legacy.py` — v1 geometry, used only to migrate v1 databases.
 - `birdseye/geometry/se3.py` — `SE3` rigid-body pose type.
@@ -96,6 +96,7 @@ The node can be restarted mid-flight and never deletes anything.
 
 - `save_dir` — the same directory. Labels go to `labels_<camera>.txt` with frame indices looked up in `flight_data.db`. An index is −1 if the database row was not written yet; `labels.resolve_frames` fills it in.
 - `debug:=true` — also writes `real.png` / `norm.png` for every capture.
+- `rectified_cameras` — cameras whose images `stream_processor` saves undistorted (default `rgb_1`..`rgb_4`, as `flight_db_node`); the others are projected with their distortion.
 
 After a flight:
 
@@ -103,8 +104,8 @@ After a flight:
 # v1 databases (2025 flights) once: convert in place, keeping flight_data.v1.db
 python3 scripts/migrate_v1_db.py --data-root $BIRDSEYE_DATA_ROOT [--dry-run] <flight dir> ...
 
-# labels for every camera (flat ground at the radar plane, v1 rules)
-python3 scripts/labels_from_db.py <flight dir> [--tags 1 2] [--apriltag-tag 8]
+# labels for every camera (flat ground at the radar plane, v1 rules; --mesh <world-frame mesh> for a 3-D ground)
+python3 scripts/labels_from_db.py <flight dir> [--tags 1 2] [--apriltag-tag 8] [--mesh <mesh.ply>]
 
 # detections and their scores
 python3 scripts/detect_flight.py <flight dir> --camera rgb_1 --weights <checkpoint>.weights.h5 --thresh 0.08
