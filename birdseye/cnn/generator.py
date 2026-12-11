@@ -15,14 +15,17 @@ def detection_head(inputs, dim=256):
     return outputs
 
 
-def heatmap_head_deep(inputs):
+def heatmap_head_deep(inputs, output_activation="sigmoid"):
+    """Heatmap head: 5 transposed convolutions (x32 upsampling) and a 1x1
+    output convolution. ``output_activation=None`` returns logits; the weights
+    are the same either way, so sigmoid checkpoints load into a logit model."""
     # assumes efficientNet backbone and 224x224 tiles
     x = tf.keras.layers.Conv2DTranspose(512, 3, strides=2, padding='same', activation='relu')(inputs)
     x = tf.keras.layers.Conv2DTranspose(256, 3, strides=2,  padding='same', activation='relu')(x)
     x = tf.keras.layers.Conv2DTranspose(128, 3, strides=2,  padding='same', activation='relu')(x)
     x = tf.keras.layers.Conv2DTranspose(64, 3, strides=2,  padding='same', activation='relu')(x)
     x = tf.keras.layers.Conv2DTranspose(32, 3, strides=2,  padding='same', activation='relu')(x)
-    x = tf.keras.layers.Conv2D(1, 1, padding='same', activation='sigmoid')(x)  # Output: heatmap
+    x = tf.keras.layers.Conv2D(1, 1, padding='same', activation=output_activation)(x)  # Output: heatmap
     return x
 
 
@@ -69,12 +72,12 @@ def pretrained_backbone(inp, unfreeze_frac=0.3, h=None, w=None, c=None, trainabl
     return x
 
 
-def generator(h, w, c, unfreeze_frac=0.3, trainable=False, use_heatmap=False):
+def generator(h, w, c, unfreeze_frac=0.3, trainable=False, use_heatmap=False, output_activation="sigmoid"):
     inp = tf.keras.Input(shape=(h, w, c), name='inp_layer')
     features = pretrained_backbone(inp, h=h, w=w, c=c, unfreeze_frac=unfreeze_frac, trainable=trainable)
 
     if use_heatmap:
-        out = heatmap_head_deep(features)
+        out = heatmap_head_deep(features, output_activation=output_activation)
         # out = heatmap_head_interp(features, h, w)
     else:
         out = detection_head(features)

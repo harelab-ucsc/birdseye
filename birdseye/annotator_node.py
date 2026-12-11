@@ -13,7 +13,6 @@ import open3d as o3d
 
 from functools import partial
 from collections import deque
-from scipy.spatial.transform import Rotation as R
 from scipy.spatial import KDTree
 
 import rclpy
@@ -36,6 +35,9 @@ from sensor_msgs.msg import Image
 
 from birdseye.camera.projection_models import ProjectionEngine, MeshBackend
 from birdseye.camera.camera import SensorConfigLoader, PinholeCameraModel
+from birdseye import flightdb
+from birdseye.geometry import conventions
+from birdseye.labels import Labels, write_labels
 from birdseye.geometry.se3 import SE3
 from birdseye_msgs.msg import CaptureComplete, CameraCapture
 
@@ -88,13 +90,13 @@ class AnnotatorNode(Node):
         self.declare_parameter("yaml_filepath", "")   # payload calibration
         self.declare_parameter("mesh_filepath", "")   # 3D reconstruction data
         self.declare_parameter("click_filepath", "")  # RTK annotations and GCPs
-        self.declare_parameter("save_dir", "")        #output path
+        self.declare_parameter("save_dir", "")        # flight directory (images, flight_data.db, labels)
+        self.declare_parameter("debug", False)        # write real.png / norm.png for every capture
         self.yaml_filepath = self.get_parameter("yaml_filepath").value
         self.mesh_filepath = self.get_parameter("mesh_filepath").value
         self.clicks_csv = self.get_parameter("click_filepath").value
         self.save_dir = self.get_parameter("save_dir").value
-        self.label_save_name = os.path.join(self.save_dir, "labels.txt")
-        os.close(os.open(self.label_save_name, os.O_CREAT | os.O_WRONLY))
+        self.debug = self.get_parameter("debug").value
 
         # --- State Machine Variables ---
         self.state_lock = threading.Lock()
@@ -131,12 +133,6 @@ class AnnotatorNode(Node):
 
         # --- Watchdog thread ---
         threading.Thread(target=self._queue_watchdog, daemon=True).start()
-
-        # --- Helper transform ---
-        self.T_ned_enu = np.eye(4)
-        self.T_ned_enu[:3, :3] = np.array(
-            [[0, 1, 0], [1, 0, 0], [0, 0, -1]]
-        )  # NED INS to ENU viz
 
     def clicks_read(self):
         self.get_logger().info(f"Reading clicks CSV: {self.clicks_csv}...")
@@ -253,35 +249,18 @@ class AnnotatorNode(Node):
     ):
         stamp = data.header.stamp
         pose = data.ins_pose_ned
-        T_ins_ned = self.pose_msg_to_matrix(pose)
+        o = pose.orientation
+        T_ins_ned = conventions.ins_to_ned(
+            pose.position.x, pose.position.y, pose.position.z, [o.x, o.y, o.z, o.w]
+        )
+        T_ins_world = conventions.ins_to_world(T_ins_ned)
 
         for cam in data.cameras:
             if cam.camera_name != 'rgb_1':
                 continue
-            # real = cv2.imread(
-            #     os.path.join(self.save_dir, cam.image_filename),
-            #     cv2.IMREAD_GRAYSCALE
-            # )
-
             path = os.path.join(self.save_dir, cam.image_filename)
-
-            self.get_logger().info(f"Reading: {path}")
-            self.get_logger().info(f"exists={os.path.exists(path)}")
-            self.get_logger().info(f"isfile={os.path.isfile(path)}")
-
-            if os.path.exists(path):
-                self.get_logger().info(f"size={os.path.getsize(path)} bytes")
-
-            real = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
-
-            if real is None:
-                self.get_logger().error(f"cv2.imread FAILED: {path}")
-            else:
-                self.get_logger().info(f"Loaded image: shape={real.shape}, dtype={real.dtype}")
-
             proj = self.pipelines[cam.camera_name]
-            T_cam_ins = proj.camera.T_cam_ins
-            T_cam_world = self.T_ned_enu @ T_ins_ned @ T_cam_ins  # cam->world
+            T_cam_world = conventions.cam_to_world(T_ins_world, proj.camera.T_cam_ins)
 
             # pose = self.localizer.localize(img, prior_pose)
 
@@ -289,23 +268,19 @@ class AnnotatorNode(Node):
 
             # TODO: all-black image filter
 
-            synth = proj.render(T_cam_world)
-            cv2.imwrite(os.path.join(self.save_dir,'real.png'), real)
-            cv2.imwrite(os.path.join(self.save_dir,'norm.png'), synth.normals)
+            if self.debug:
+                real = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+                if real is None:
+                    self.get_logger().error(f"cv2.imread failed: {path}")
+                else:
+                    synth = proj.render(T_cam_world)
+                    cv2.imwrite(os.path.join(self.save_dir, 'real.png'), real)
+                    cv2.imwrite(os.path.join(self.save_dir, 'norm.png'), synth.normals)
 
             # TODO: hloc localization process
 
-            # --- Annotate; diagnostic comparative for w/ and w/o register ---
             # annotate() serializes writes across the save workers
-            tags = self.labels[visible]
-            pix = pixels[visible]
-            labels = np.hstack((pix, tags[:, None]))
-            self.annotate(cam.image_filename, labels)
-
-            # tags = self.labels[visible_r]
-            # pix = pixels_r[visible_r]
-            # labels = np.hstack((pix, tags[:, None]))
-            # self.annotate(cam.image_filename, labels, save_name='labelsReg.txt')
+            self.annotate(cam.camera_name, path, pixels[visible], self.labels[visible])
 
     def register_pose(
         self,
@@ -629,36 +604,26 @@ class AnnotatorNode(Node):
         gy_i = gy[v, u]
         return np.stack((gx_i, gy_i), axis=-1)
 
-    def pose_msg_to_matrix(self, pose):
-        t = [pose.position.x, pose.position.y, pose.position.z]
-        quat = [
-            pose.orientation.x,
-            pose.orientation.y,
-            pose.orientation.z,
-            pose.orientation.w,
-        ]
-        rot = R.from_quat(quat).as_matrix()
+    def annotate(self, camera, image_path, pixels, tags):
+        """Append one frame's labels to ``labels_<camera>.txt`` in the label
+        file format of ``birdseye.labels`` (value = the click's tag).
 
-        Tf = np.eye(4)
-        Tf[:3, :3] = rot
-        Tf[:3, 3] = t
-        return Tf
-
-    def annotate(self, img_file, labels, save_name=None):
-        if save_name is None:
-            save_name = self.label_save_name
-
-        lines = []
-        for label in labels:
-            try:  # if label is an iterable
-                vals = ",".join([str(x) for x in label])
-            except TypeError:  # else
-                vals = str(label)
-            lines.append(f"{img_file} {vals}\n")
-
+        The frame index is the image's row in ``flight_data.db``, written by
+        ``flight_db_node`` in the same directory; if the row is not there, the
+        index is -1 (``labels.resolve_frames`` fills it in later)."""
+        idx = flightdb.frame_index(self.save_dir, camera, os.path.basename(image_path))
+        if idx is None:
+            self.get_logger().warn(f"{os.path.basename(image_path)} is not in flight_data.db; frame index -1")
+            idx = -1
+        rows = Labels(
+            np.full(len(pixels), idx, dtype=np.int64),
+            [image_path] * len(pixels),
+            np.asarray(pixels, dtype=np.float64).reshape(-1, 2),
+            np.asarray(tags, dtype=np.float64),
+        )
         # Eight save workers append to the same file.
-        with self.label_lock, open(save_name, "a") as f:
-            f.writelines(lines)
+        with self.label_lock:
+            write_labels(os.path.join(self.save_dir, f"labels_{camera}.txt"), rows, append=True)
 
     def _queue_watchdog(self):
         while rclpy.ok():
