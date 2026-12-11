@@ -108,13 +108,15 @@ def target_clicks(flight, tags=None):
     return np.flatnonzero(np.isin(flight.click_tags, list(tags)))
 
 
-def labels_from_flight(flight, camera, frames, click_idx, buffer_px=V1_BUFFER_PX):
+def labels_from_flight(flight, camera, frames, click_idx, buffer_px=V1_BUFFER_PX, ground=None):
     """Labels for ``camera``: in each frame of ``frames``, the clicks of
-    ``click_idx`` that are ``in_view`` on the radar ground plane, with value
+    ``click_idx`` that are ``in_view`` on the ground (radar plane, or the
+    ``ground`` backend; see ``geospatial.clicks_on_ground``), with value
     1.0, in frame order and then click order (as v1 ``autoProcess``)."""
     idx, paths, xy = [], [], [np.empty((0, 2))]
     for i in frames:
-        pixels, visible = in_view(flight, camera, i, clicks_on_ground(flight, camera, i, click_idx), buffer_px)
+        clicks = clicks_on_ground(flight, camera, i, click_idx, ground)
+        pixels, visible = in_view(flight, camera, i, clicks, buffer_px, ground=ground)
         n = int(visible.sum())
         idx += [i] * n
         paths += [flight.frames[camera].image_path[i]] * n
@@ -123,9 +125,9 @@ def labels_from_flight(flight, camera, frames, click_idx, buffer_px=V1_BUFFER_PX
     return Labels(np.array(idx, dtype=np.int64), paths, xy, np.ones(len(xy)))
 
 
-def to_ground(flight, camera, labels, frames=None):
+def to_ground(flight, camera, labels, frames=None, ground=None):
     """World points (N,3): each row back-projected onto its frame's radar
-    ground plane (``Flight.backproject``).
+    ground plane, or onto the ``ground`` backend (``Flight.backproject``).
 
     Rows whose frame is not in ``frames`` (if given), and rays that miss the
     plane, are NaN. Raises ValueError if a row's image is not the image stored
@@ -144,28 +146,29 @@ def to_ground(flight, camera, labels, frames=None):
             if os.path.basename(labels.image_path[r]) != stored:
                 raise ValueError(f"row for frame {i} names {labels.image_path[r]}, the database has {stored}")
         if keep is None or i in keep:
-            world[rows] = flight.backproject(camera, i, labels.xy[rows])
+            world[rows] = flight.backproject(camera, i, labels.xy[rows], ground)
     return world
 
 
-def click_distances(flight, camera, labels):
+def click_distances(flight, camera, labels, ground=None):
     """Horizontal distance (m, (N,)) from each back-projected label
     (``to_ground``) to the nearest click; NaN where a ray misses."""
     if len(flight.clicks) == 0:
         raise ValueError("the flight has no clicks")
-    world = to_ground(flight, camera, labels)
+    world = to_ground(flight, camera, labels, ground=ground)
     distance = np.full(len(labels), np.nan)
     hit = ~np.isnan(world[:, 0])
     distance[hit] = cKDTree(flight.clicks[:, :2]).query(world[hit, :2])[0]
     return distance
 
 
-def check_labels(flight, camera, labels):
+def check_labels(flight, camera, labels, ground=None):
     """Largest ``click_distances`` (m); 0.0 without labels, NaN if any ray missed.
 
     Labels made by projecting the clicks back-project onto them, so this is
-    ~0 (float rounding) for a consistent flight database and label file.
+    ~0 (float rounding; Open3D raycasts in float32) for a consistent flight
+    database and label file, given the ``ground`` the labels were made with.
     """
     if len(labels) == 0:
         return 0.0
-    return float(np.max(click_distances(flight, camera, labels)))
+    return float(np.max(click_distances(flight, camera, labels, ground)))

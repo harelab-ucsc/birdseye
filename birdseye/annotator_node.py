@@ -36,6 +36,7 @@ from sensor_msgs.msg import Image
 from birdseye.camera.projection_models import ProjectionEngine, MeshBackend
 from birdseye.camera.camera import SensorConfigLoader, PinholeCameraModel
 from birdseye import flightdb
+from birdseye.flight_db_node import DEFAULT_RECTIFIED
 from birdseye.geometry import conventions
 from birdseye.labels import Labels, write_labels
 from birdseye.geometry.se3 import SE3
@@ -92,11 +93,13 @@ class AnnotatorNode(Node):
         self.declare_parameter("click_filepath", "")  # RTK annotations and GCPs
         self.declare_parameter("save_dir", "")        # flight directory (images, flight_data.db, labels)
         self.declare_parameter("debug", False)        # write real.png / norm.png for every capture
+        self.declare_parameter("rectified_cameras", DEFAULT_RECTIFIED)  # saved undistorted by stream_processor
         self.yaml_filepath = self.get_parameter("yaml_filepath").value
         self.mesh_filepath = self.get_parameter("mesh_filepath").value
         self.clicks_csv = self.get_parameter("click_filepath").value
         self.save_dir = self.get_parameter("save_dir").value
         self.debug = self.get_parameter("debug").value
+        self.rectified_cameras = set(self.get_parameter("rectified_cameras").value)
 
         # --- State Machine Variables ---
         self.state_lock = threading.Lock()
@@ -169,7 +172,7 @@ class AnnotatorNode(Node):
         self.get_logger().info("Setting up cameras...")
         for cam_name in self.cam_loader.list_cameras():
             cam_cfg = self.cam_loader.get_camera(cam_name)
-            cam = PinholeCameraModel.from_config(cam_cfg)
+            cam = PinholeCameraModel.from_config(cam_cfg, rectified=cam_name in self.rectified_cameras)
             backend = self.backend  # shared mesh
             proj = ProjectionEngine(cam, backend)
             self.pipelines[cam_name] = proj

@@ -30,6 +30,7 @@ from dataclasses import dataclass
 
 from birdseye.camera.camera import CameraConfig, SensorConfigLoader, PinholeCameraModel
 from birdseye.camera.geo_datasets import GeoTIFF, GeoPointCloud
+from birdseye.geometry import conventions
 from birdseye.geometry.se3 import SE3
 
 
@@ -101,10 +102,10 @@ def to_pyvista_mesh(o3d_mesh):
 
 
 def draw_camera(
-    loader, proj, cam_name, color, T_ins_world, stride=STRIDE, verbose=False
+    loader, proj, cam_name, color, T_ins_world, stride=STRIDE, verbose=False, rectified=True
 ):
     cam_cfg = loader.get_camera(cam_name)
-    cam = PinholeCameraModel.from_config(cam_cfg)
+    cam = PinholeCameraModel.from_config(cam_cfg, rectified)
     proj.camera = cam
     image_shape = proj.camera.image_shape()
     stride = stride
@@ -222,6 +223,83 @@ class GeometryBackend(ABC):
         """
         pass
 
+    def snap_points_along_direction(
+        self,
+        points,
+        direction=np.array([0.0, 0.0, 1.0]),
+        max_distance=np.inf,
+    ):
+        """
+        Project points onto the geometry along a specified direction.
+
+        Rays are cast in both +direction and -direction, and the nearest
+        intersection is chosen.
+
+        Parameters
+        ----------
+        points : (N,3) ndarray
+            World coordinates.
+        direction : (3,) array_like
+            Projection direction (need not be unit length).
+            Examples:
+                ENU vertical : [0,0,1]
+                NED vertical : [0,0,-1]
+                East-West    : [1,0,0]
+        max_distance : float
+            Ignore intersections farther than this distance.
+
+        Returns
+        -------
+        snapped : (N,3) ndarray
+            Snapped coordinates, row-aligned with `points`. Rows are NaN if no
+            intersection exists (e.g. the point lies outside the mesh extent).
+        """
+        points = np.asarray(points, dtype=np.float64)
+        direction = np.asarray(direction, dtype=np.float64)
+
+        norm = np.linalg.norm(direction)
+        if norm < 1e-8:
+            raise ValueError("direction must have nonzero length")
+
+        direction = direction / norm
+        dirs = np.tile(direction, (len(points), 1))
+
+        t_pos = self.raycast(points, dirs)["t_hit"]
+        t_neg = self.raycast(points, -dirs)["t_hit"]
+
+        valid_pos = np.isfinite(t_pos) & (t_pos <= max_distance)
+        valid_neg = np.isfinite(t_neg) & (t_neg <= max_distance)
+
+        choose_pos = valid_pos & (~valid_neg | (t_pos <= t_neg))
+        choose_neg = valid_neg & (~valid_pos | (t_neg < t_pos))
+
+        snapped = np.full_like(points, np.nan)
+
+        snapped[choose_pos] = (
+            points[choose_pos]
+            + t_pos[choose_pos, None] * direction
+        )
+
+        snapped[choose_neg] = (
+            points[choose_neg]
+            - t_neg[choose_neg, None] * direction
+        )
+
+        return snapped
+
+    def line_of_sight(self, origin, points, epsilon):
+        """Mask (N,): the first surface hit on the way from ``origin`` (3,)
+        to each point is the point itself, within ``epsilon`` (m). NaN
+        points are not visible."""
+        points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+        origins = np.repeat(np.asarray(origin, dtype=np.float64)[None, :], len(points), axis=0)
+        vectors = points - origins
+        target_dist = np.linalg.norm(vectors, axis=1)
+        dirs = vectors / (target_dist[:, None] + 1e-12)
+        t_hit = self.raycast(origins, dirs)["t_hit"]
+        with np.errstate(invalid="ignore"):
+            return np.isfinite(t_hit) & (np.abs(t_hit - target_dist) <= epsilon)
+
 
 class ProjectionEngine:
     def __init__(self, camera, backend):
@@ -277,20 +355,9 @@ class ProjectionEngine:
         )
 
     def occlusion_mask(self, world_points, T_cam_world, epsilon):
-        cam_origin = T_cam_world[:3, 3]
-        origins = np.repeat(cam_origin[None, :], len(world_points), axis=0)
-        vectors = world_points - origins
-        target_dist = np.linalg.norm(vectors, axis=1)
-        dirs = vectors / (target_dist[:, None] + 1e-12)
-        hit_result = self.backend.raycast(origins, dirs)
-        t_hit = hit_result["t_hit"]
-
-        # visible if:
-        #   first thing hit is the target itself
-        finite = np.isfinite(t_hit)
-        close = np.abs(t_hit - target_dist) <= epsilon
-        not_occluded = finite & close
-        return not_occluded
+        """Mask (N,): points seen from the camera center, not hidden behind
+        other geometry (``GeometryBackend.line_of_sight``)."""
+        return self.backend.line_of_sight(T_cam_world[:3, 3], world_points, epsilon)
 
     def visible_world_points(
         self,
@@ -326,6 +393,9 @@ class ProjectionEngine:
     ):
         """
         Render a synthetic observation suitable for contour registration.
+
+        The render is an undistorted pinhole view with ``camera.K``: its pixels
+        are rectified pixels even when ``camera.rectified`` is False.
 
         Returns
         -------
@@ -401,16 +471,19 @@ class ProjectionEngine:
             axis=1,
         ).astype(np.float32)
 
-        # Get contour 3D points
-        contour_rc = self.image_to_world(contour_pixels, T_cam_world)
-        contour_world = contour_rc.points
+        # Get contour 3D points. Render pixels are pinhole pixels, so their
+        # rays skip the camera's distortion.
+        dirs = conventions.pixels_to_rays(self.camera.K, contour_pixels) @ T_cam_world[:3, :3].T
+        origins = np.repeat(T_cam_world[None, :3, 3], len(dirs), axis=0)
+        t_hit = self.backend.raycast(origins, dirs)["t_hit"]
+        contour_world = origins + dirs * t_hit[:, None]
 
         # Edge normal directions
         contour_normals = np.stack((gx_syn[vv, uu], gy_syn[vv, uu]), axis=1)
 
         return SyntheticView(
             contour_pixels=contour_pixels,
-            contour_world=contour_rc.points,
+            contour_world=contour_world,
             contour_normals=contour_normals,
             edge_map=edge,
             distance=distance,
@@ -421,6 +494,9 @@ class ProjectionEngine:
         )
 
     def analytic_projection_jacobian(self, T, Pw):
+        """(N,2,6) pinhole Jacobian of pixels w.r.t. a left-sided se(3) update
+        of the world->camera transform T. Lens distortion is not included:
+        these are rectified-pixel derivatives."""
         N = len(Pw)
         R = T[:3,:3]
         t = T[:3,3]
@@ -507,6 +583,15 @@ class MeshBackend(GeometryBackend):
         scene.add_triangles(tmesh)
         return cls(scene, origin)
 
+    @classmethod
+    def from_file(cls, path, fill_holes=False):
+        """Build a backend from a mesh file in world coordinates (UTM ENU,
+        WGS84 height; any format Open3D reads)."""
+        mesh = o3d.io.read_triangle_mesh(str(path))
+        if not mesh.has_triangles():
+            raise ValueError(f"{path}: no triangles (missing file or not a mesh)")
+        return cls.from_triangle_mesh(mesh, fill_holes)
+
     def _cast(self, origins, directions):
         rel = np.asarray(origins, dtype=np.float64) - self.origin
         rays = np.hstack((rel, np.asarray(directions, dtype=np.float64)))
@@ -537,70 +622,6 @@ class MeshBackend(GeometryBackend):
             "primitive_ids": ans["primitive_ids"].numpy(),
             "primitive_normals": ans["primitive_normals"].numpy(),
         }
-
-    def snap_points_along_direction(
-        self,
-        points,
-        direction=np.array([0.0, 0.0, 1.0]),
-        max_distance=np.inf,
-    ):
-        """
-        Project points onto the mesh along a specified direction.
-
-        Rays are cast in both +direction and -direction, and the nearest
-        intersection is chosen.
-
-        Parameters
-        ----------
-        points : (N,3) ndarray
-            World coordinates.
-        direction : (3,) array_like
-            Projection direction (need not be unit length).
-            Examples:
-                ENU vertical : [0,0,1]
-                NED vertical : [0,0,-1]
-                East-West    : [1,0,0]
-        max_distance : float
-            Ignore intersections farther than this distance.
-
-        Returns
-        -------
-        snapped : (N,3) ndarray
-            Snapped coordinates, row-aligned with `points`. Rows are NaN if no
-            intersection exists (e.g. the point lies outside the mesh extent).
-        """
-        points = np.asarray(points, dtype=np.float64)
-        direction = np.asarray(direction, dtype=np.float64)
-
-        norm = np.linalg.norm(direction)
-        if norm < 1e-8:
-            raise ValueError("direction must have nonzero length")
-
-        direction = direction / norm
-        dirs = np.tile(direction, (len(points), 1))
-
-        t_pos = self.raycast(points, dirs)["t_hit"]
-        t_neg = self.raycast(points, -dirs)["t_hit"]
-
-        valid_pos = np.isfinite(t_pos) & (t_pos <= max_distance)
-        valid_neg = np.isfinite(t_neg) & (t_neg <= max_distance)
-
-        choose_pos = valid_pos & (~valid_neg | (t_pos <= t_neg))
-        choose_neg = valid_neg & (~valid_pos | (t_neg < t_pos))
-
-        snapped = np.full_like(points, np.nan)
-
-        snapped[choose_pos] = (
-            points[choose_pos]
-            + t_pos[choose_pos, None] * direction
-        )
-
-        snapped[choose_neg] = (
-            points[choose_neg]
-            - t_neg[choose_neg, None] * direction
-        )
-
-        return snapped
 
 
 if __name__ == "__main__":
@@ -753,7 +774,7 @@ if __name__ == "__main__":
 
     loader = SensorConfigLoader(args.yaml_filepath)
     cam_cfg = loader.get_camera("rgb_1")
-    cam = PinholeCameraModel.from_config(cam_cfg)
+    cam = PinholeCameraModel.from_config(cam_cfg, rectified=True)  # rgb_1 is saved rectified
     proj = ProjectionEngine(cam, backend)
     clicks = backend.snap_points_along_direction(
         clicks,
@@ -769,7 +790,7 @@ if __name__ == "__main__":
     )
 
     cam_cfg = loader.get_camera('rgb_1')
-    cam = PinholeCameraModel.from_config(cam_cfg)
+    cam = PinholeCameraModel.from_config(cam_cfg, rectified=True)
     proj.camera = cam
     # T_cam_ins = cam_cfg.T_cam_ins
     # T_cam_world = T_ins_world @ T_cam_ins
