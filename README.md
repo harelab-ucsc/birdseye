@@ -1,6 +1,6 @@
 # birdsEye
 
-> **Version note** — `main` is v2 (3-D ray casting, SE(3) poses, one documented frame convention), under active development. The v1 SQLite line used for the 2025 flights is tag [`v1.0.0`](https://github.com/harelab-ucsc/birdseye/tree/v1.0.0) / branch [`v1`](https://github.com/harelab-ucsc/birdseye/tree/v1). The held-out numbers of the manuscript ([arXiv:2609.28767](https://arxiv.org/abs/2609.28767), Table 6: R = 0.563, GMCF = 0.223) are reproduced exactly on `main`; see [Reproducing the manuscript's held-out test](#reproducing-the-manuscripts-held-out-test).
+> **Version note** — `main` is v2 (3-D ray casting, SE(3) poses, one documented frame convention), under active development. The v1 SQLite line used for the 2025 flights is tag [`v1.0.0`](https://github.com/harelab-ucsc/birdseye/tree/v1.0.0) / branch [`v1`](https://github.com/harelab-ucsc/birdseye/tree/v1). The held-out numbers of the article ([*Remote Sens.* **2026**, 18(24), 4243](https://doi.org/10.3390/rs18244243); R = 0.563, GMCF = 0.223) are reproduced exactly on `main`; see [Reproducing the article's held-out test](#reproducing-the-articles-held-out-test).
 
 Review GUI for adjudicating detections: [birdseye-review](https://github.com/harelab-ucsc/birdseye-review).
 
@@ -29,7 +29,7 @@ Nodes:
 Projection, CNN and planning:
 
 - `birdseye/camera/` — `ProjectionEngine` over `FlatWorldBackend` / `MeshBackend` (`projection_models.py`), `PinholeCameraModel` and payload-calibration loading (`camera.py`), keyframe selection (`keyframes.py`), GeoJSON / point-cloud / GeoTIFF readers (`geo_datasets.py`).
-- `birdseye/cnn/` — tile/frame loaders with explicit augmentation flags (`tile_loader.Augmentation`), the heatmap model (`generator.py`, EfficientNetV2-B3 + `heatmap_head_deep`, sigmoid or logit output; loads the manuscript checkpoints), training, tiled inference, and flight-wide detection (`detect.py`).
+- `birdseye/cnn/` — tile/frame loaders with explicit augmentation flags (`tile_loader.Augmentation`), the heatmap model (`generator.py`, EfficientNetV2-B3 + `heatmap_head_deep`, sigmoid or logit output; loads the published checkpoints), training, tiled inference, and flight-wide detection (`detect.py`).
 - `birdseye/PathPlanner/` — flight-plan generation from surveyed clicks.
 
 Scripts (`scripts/`):
@@ -113,7 +113,7 @@ python3 scripts/score_detections.py <flight dir> <flight dir>/detections_rgb_1.t
 
 `--help` on each script documents its options and checks.
 
-## Reproducing the manuscript's held-out test
+## Reproducing the article's held-out test
 
 The published detections were made by an earlier analysis script. `main` carries the same pipeline (`cnn/detect.py`; its docstrings cite the source).
 
@@ -155,13 +155,16 @@ PYTHONPATH=$PWD python3 -m pytest test/ --ignore=test/test_copyright.py
 Citation metadata is in [`CITATION.cff`](CITATION.cff) (GitHub: "Cite this repository"). Please cite the article:
 
 ```bibtex
-@misc{masters2026birdseye,
-  title         = {Human-in-the-Loop Geospatial Annotation for Rapid Dataset Construction in Field-Deployed {UAV} Systems},
-  author        = {Masters, Morgan and Korycki, Adam and Bender, Nikolaas and Altaffer, T. Luca and Kuipers, Nick and Josephson, Colleen and McGuire, Steve},
-  year          = {2026},
-  eprint        = {2609.28767},
-  archivePrefix = {arXiv},
-  url           = {https://arxiv.org/abs/2609.28767}
+@article{masters2026birdseye,
+  title   = {Human-in-the-Loop Geospatial Annotation for Rapid Dataset Construction in Field-Deployed {UAV} Systems},
+  author  = {Masters, Morgan and Korycki, Adam and Bender, Nikolaas and Altaffer, T. Luca and Kuipers, Nick and Josephson, Colleen and McGuire, Steve},
+  journal = {Remote Sensing},
+  volume  = {18},
+  number  = {24},
+  pages   = {4243},
+  year    = {2026},
+  doi     = {10.3390/rs18244243},
+  url     = {https://www.mdpi.com/2072-4292/18/24/4243}
 }
 ```
 

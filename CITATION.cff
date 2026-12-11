@@ -53,7 +53,13 @@ preferred-citation:
     - given-names: "Steve"
       family-names: "McGuire"
       affiliation: "Dept. Electrical and Computer Engineering, University of California Santa Cruz"
-  url: "https://arxiv.org/abs/2609.28767"
-  identifiers:
-    - type: other
-      value: "arXiv:2609.28767"
+  journal: "Remote Sensing"
+  publisher:
+    name: "MDPI"
+  volume: 18
+  issue: 24
+  start: "4243"
+  year: 2026
+  month: 12
+  doi: "10.3390/rs18244243"
+  url: "https://www.mdpi.com/2072-4292/18/24/4243"
